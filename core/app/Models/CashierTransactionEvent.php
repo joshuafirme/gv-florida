@@ -57,7 +57,7 @@ class CashierTransactionEvent extends Model
 
     public function scopeBookingTransactions($query)
     {
-        return $query->whereIn('status', self::BOOKING_TRANSACTION_STATUSES);
+        return $query->whereIn($this->qualifyColumn('status'), self::BOOKING_TRANSACTION_STATUSES);
     }
 
     public function scopeReportableForDate(
@@ -80,7 +80,7 @@ class CashierTransactionEvent extends Model
                 $periodStart,
                 $periodEnd,
             ])
-            ->whereDate(
+            ->where(
                 $this->qualifyColumn('journey_date'),
                 '>=',
                 $periodStart->toDateString()

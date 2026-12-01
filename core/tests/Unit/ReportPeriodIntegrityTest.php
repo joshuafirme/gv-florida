@@ -5,6 +5,10 @@ namespace Tests\Unit;
 use App\Constants\Status;
 use App\Models\Admin;
 use App\Models\Deposit;
+use App\Models\TicketRefund;
+use App\Models\TicketCancellation;
+use App\Models\TicketVoid;
+use App\Models\OnlineTicketValidation;
 use App\Services\CashierDashboardService;
 use App\Services\CashierTransactionRecorder;
 use App\Services\DailyReportService;
@@ -28,6 +32,10 @@ class ReportPeriodIntegrityTest extends TestCase
         });
         Schema::create('booked_tickets', function (Blueprint $table) {
             $table->id();
+        });
+        Schema::create('slip_series_numbers', function (Blueprint $table) {
+            $table->id();
+            $table->unsignedBigInteger('booked_ticket_id');
         });
         Schema::create('deposits', function (Blueprint $table) {
             $table->id();
@@ -114,6 +122,79 @@ class ReportPeriodIntegrityTest extends TestCase
         $this->assertSame(100.0, $shift['summary']['gross_sales']);
         $this->assertSame(20.0, $shift['summary']['refunds']);
         $this->assertSame(80.0, $shift['summary']['net_collection']);
+    }
+
+    public function test_daily_backfill_only_revisits_payments_with_missing_seat_sales(): void
+    {
+        Schema::create('user_discounts', function (Blueprint $table) {
+            $table->id();
+            $table->unsignedBigInteger('deposit_id');
+        });
+        DB::table('booked_tickets')->insert(['id' => 10]);
+        $this->insertDeposit(1, '2026-10-13 08:00:00', '2026-10-13 08:00:00');
+        DB::table('deposits')->where('id', 1)->update(['booked_ticket_id' => 10]);
+        DB::table('slip_series_numbers')->insert([
+            ['id' => 101, 'booked_ticket_id' => 10], ['id' => 102, 'booked_ticket_id' => 10],
+        ]);
+        $this->insertEvent(1, null, 'Sold', 'Online', 100, '2026-10-13 08:00:00');
+        DB::table('cashier_transaction_events')->where('id', 1)->update([
+            'deposit_id' => 1, 'slip_series_number_id' => 101, 'event_key' => 'sold:1:101',
+        ]);
+
+        $recorder = new CapturingCashierTransactionRecorder();
+        $recorder->backfillAllForDate(Carbon::parse('2026-10-13'));
+        $this->assertSame([1], $recorder->recordedDepositIds);
+
+        $this->insertEvent(2, null, 'Sold', 'Online', 100, '2026-10-13 08:00:00');
+        DB::table('cashier_transaction_events')->where('id', 2)->update([
+            'deposit_id' => 1, 'slip_series_number_id' => 102, 'event_key' => 'sold:1:102',
+        ]);
+        $recorder->recordedDepositIds = [];
+        $recorder->backfillAllForDate(Carbon::parse('2026-10-13'));
+        $this->assertSame([], $recorder->recordedDepositIds);
+    }
+
+    public function test_daily_backfill_skips_actions_and_validations_already_in_the_ledger(): void
+    {
+        foreach (['ticket_refunds', 'ticket_cancellations', 'ticket_voids'] as $table) {
+            DB::table($table)->insert([
+                'id' => 1, 'processed_by_admin_id' => 1,
+                'created_at' => '2026-10-13 08:00:00', 'updated_at' => '2026-10-13 08:00:00',
+            ]);
+        }
+        DB::table('online_ticket_validations')->insert([
+            'id' => 1, 'validated_by_admin_id' => 1, 'discount_applied_by_admin_id' => 1,
+            'validated_at' => '2026-10-13 09:00:00', 'discount_authorized_at' => '2026-10-13 08:00:00',
+        ]);
+        $recorder = new CapturingCashierTransactionRecorder();
+        $recorder->backfillAllForDate(Carbon::parse('2026-10-13'));
+        $this->assertSame(['refunded:1', 'cancelled:1', 'voided:1', 'discount-override:1', 'online-validation:1'], $recorder->recordedActionKeys);
+
+        foreach ($recorder->recordedActionKeys as $index => $key) {
+            $this->insertEvent($index + 1, 1, 'Validated', 'Online', 0, '2026-10-13 08:00:00');
+            DB::table('cashier_transaction_events')->where('id', $index + 1)->update(['event_key' => $key]);
+        }
+        $recorder->recordedActionKeys = [];
+        $recorder->backfillAllForDate(Carbon::parse('2026-10-13'));
+        $this->assertSame([], $recorder->recordedActionKeys);
+    }
+
+    public function test_daily_backfill_reads_payment_sources_in_batches(): void
+    {
+        foreach (range(1, 205) as $id) {
+            $this->insertDeposit($id, '2026-10-13 08:00:00', '2026-10-13 08:00:00');
+        }
+        DB::enableQueryLog();
+        $recorder = new CapturingCashierTransactionRecorder();
+        $recorder->backfillAllForDate(Carbon::parse('2026-10-13'));
+        $queries = collect(DB::getQueryLog())->filter(fn ($query) => str_starts_with($query['query'], 'select * from "deposits"'));
+        DB::disableQueryLog();
+
+        $this->assertSame(range(1, 205), $recorder->recordedDepositIds);
+        $this->assertCount(3, $queries);
+        foreach ($queries as $query) {
+            $this->assertStringContainsString('limit 100', $query['query']);
+        }
     }
 
     public function test_timestamp_repair_restores_each_transaction_from_its_authoritative_source(): void
@@ -362,6 +443,7 @@ class ReportPeriodIntegrityTest extends TestCase
 class CapturingCashierTransactionRecorder extends CashierTransactionRecorder
 {
     public array $recordedDepositIds = [];
+    public array $recordedActionKeys = [];
 
     public function __construct()
     {
@@ -371,5 +453,30 @@ class CapturingCashierTransactionRecorder extends CashierTransactionRecorder
     public function recordSold(Deposit $deposit): void
     {
         $this->recordedDepositIds[] = (int) $deposit->id;
+    }
+
+    public function recordRefund(TicketRefund $refund): void
+    {
+        $this->recordedActionKeys[] = 'refunded:' . $refund->id;
+    }
+
+    public function recordCancellation(TicketCancellation $cancellation): void
+    {
+        $this->recordedActionKeys[] = 'cancelled:' . $cancellation->id;
+    }
+
+    public function recordVoid(TicketVoid $void): void
+    {
+        $this->recordedActionKeys[] = 'voided:' . $void->id;
+    }
+
+    public function recordOnlineDiscountOverride(OnlineTicketValidation $validation): void
+    {
+        $this->recordedActionKeys[] = 'discount-override:' . $validation->id;
+    }
+
+    public function recordOnlineValidation(OnlineTicketValidation $validation): void
+    {
+        $this->recordedActionKeys[] = 'online-validation:' . $validation->id;
     }
 }

@@ -141,6 +141,27 @@ class CashierDashboardServiceTest extends TestCase
         $this->assertSame('KM 595', $transaction->km_post_label);
     }
 
+    public function test_repeated_route_and_drop_off_lookups_are_resolved_once_per_batch(): void
+    {
+        $route = (new VehicleRoute())->forceFill(['id' => 10]);
+        $trip = (new Trip())->setRelation('route', $route);
+        $ticket = (new BookedTicket())->forceFill(['dropping_point' => 2]);
+        $ticket->setRelation('trip', $trip);
+        $ticket->setRelation('drop', new Counter(['name' => 'Destination']));
+        $transaction = (new CashierTransactionEvent())->forceFill([
+            'drop_off' => 'Destination', 'km_post' => 488, 'snapshot' => ['dropping_point' => 2],
+        ]);
+        $transaction->setRelation('bookedTicket', $ticket);
+        $routeStops = $this->createMock(RouteStopService::class);
+        $routeStops->expects($this->once())->method('kmPostForRoute')->with($route, 2, 488)->willReturn(595);
+        $service = new CashierDashboardService($this->createMock(CashierTransactionRecorder::class), $routeStops);
+        $transactions = collect(range(1, 50))->map(fn () => clone $transaction);
+
+        $service->applyDynamicKmPosts($transactions);
+
+        $this->assertSame([595], $transactions->pluck('km_post')->unique()->values()->all());
+    }
+
     private function transaction(
         string $status,
         float $amount,

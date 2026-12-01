@@ -114,42 +114,51 @@ class CashierDashboardService
 
     public function summarize(Collection $transactions): array
     {
-        $sold = $transactions->where('status', 'Sold');
-        $transferUpgrades = $transactions->where('status', TicketTransferService::STATUS_UPGRADED)
-            ->filter(fn ($transaction) => (float) $transaction->amount > 0);
-        $managementRefunds = $transactions->where('status', TicketTransferService::STATUS_MANAGEMENT_TRANSFERRED)
-            ->filter(fn ($transaction) => (float) $transaction->amount < 0);
-        $saleSurcharges = (float) $sold->sum('surcharge_amount');
-        $upgradeFares = (float) $transferUpgrades->sum('amount');
-        $surcharges = $saleSurcharges + $upgradeFares;
-        $refunds = $transactions->whereIn('status', ['Refunded', 'Discount Override'])
-            ->concat($managementRefunds);
+        return $this->summarizeAggregates($transactions->groupBy('status')->map(
+            fn (Collection $events, string $status) => (object) [
+                'status' => $status,
+                'event_count' => $events->count(),
+                'amount' => $events->sum('amount'),
+                'positive_amount' => $events->filter(fn ($event) => (float) $event->amount > 0)->sum('amount'),
+                'negative_amount' => $events->filter(fn ($event) => (float) $event->amount < 0)->sum('amount'),
+                'discount_amount' => $events->sum('discount_amount'),
+                'surcharge_amount' => $events->sum('surcharge_amount'),
+            ]
+        ));
+    }
+
+    public function summarizeAggregates(Collection $aggregates): array
+    {
+        $sold = $aggregates->where('status', 'Sold');
+        $upgradeFares = (float) $aggregates->where('status', TicketTransferService::STATUS_UPGRADED)->sum('positive_amount');
+        $managementRefunds = (float) $aggregates->where('status', TicketTransferService::STATUS_MANAGEMENT_TRANSFERRED)->sum('negative_amount');
+        $overrides = (float) $aggregates->where('status', 'Discount Override')->sum('amount');
 
         return [
-            'tickets' => $sold->count(),
+            'tickets' => (int) $sold->sum('event_count'),
             // Sold amounts already include sale-time surcharges. Upgrade fares
             // are separate positive collections and also form part of gross sales.
             'gross_sales' => (float) $sold->sum('amount') + $upgradeFares,
-            'discounts' => (float) $sold->sum('discount_amount')
-                + abs((float) $transactions->where('status', 'Discount Override')->sum('amount')),
-            'surcharges' => $surcharges,
+            'discounts' => (float) $sold->sum('discount_amount') + abs($overrides),
+            'surcharges' => (float) $sold->sum('surcharge_amount') + $upgradeFares,
             // A discount override on an already-paid online ticket is money
             // returned by the cashier, so it is a refund outflow for collection
             // reconciliation even though it remains classified as a discount.
-            'refunds' => abs((float) $refunds->sum('amount')),
-            'voids' => abs((float) $transactions->where('status', 'Voided')->sum('amount')),
-            'rebooked' => $transactions->where('status', 'Rebooked')->count(),
-            'cancelled' => $transactions->where('status', 'Cancelled')->count(),
-            'net_collection' => (float) $transactions->sum('amount'),
-            'transaction_count' => $transactions->count(),
+            'refunds' => abs((float) $aggregates->where('status', 'Refunded')->sum('amount') + $overrides + $managementRefunds),
+            'voids' => abs((float) $aggregates->where('status', 'Voided')->sum('amount')),
+            'rebooked' => (int) $aggregates->where('status', 'Rebooked')->sum('event_count'),
+            'cancelled' => (int) $aggregates->where('status', 'Cancelled')->sum('event_count'),
+            'net_collection' => (float) $aggregates->sum('amount'),
+            'transaction_count' => (int) $aggregates->sum('event_count'),
         ];
     }
 
     public function applyDynamicKmPosts(Collection $transactions): Collection
     {
         $routeStops = $this->routeStopService ?? app(RouteStopService::class);
+        $kmPosts = [];
 
-        return $transactions->each(function ($transaction) use ($routeStops) {
+        return $transactions->each(function ($transaction) use ($routeStops, &$kmPosts) {
             if (!$transaction instanceof CashierTransactionEvent || !$transaction->bookedTicket) {
                 return;
             }
@@ -165,11 +174,13 @@ class CashierDashboardService
                 return;
             }
 
-            $kmPost = $routeStops->kmPostForRoute(
-                $ticket->trip?->route,
-                $dropId,
-                $transaction->km_post
-            );
+            $route = $ticket->trip?->route;
+            $routeKey = $route ? ($route->getKey() ?? spl_object_id($route)) : null;
+            $key = json_encode([$routeKey, $dropId, $transaction->km_post]);
+            if (!array_key_exists($key, $kmPosts)) {
+                $kmPosts[$key] = $routeStops->kmPostForRoute($route, $dropId, $transaction->km_post);
+            }
+            $kmPost = $kmPosts[$key];
 
             if ($kmPost !== null) {
                 $transaction->setAttribute('km_post', $kmPost);
