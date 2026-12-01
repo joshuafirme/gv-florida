@@ -1,5 +1,12 @@
 @extends('admin.layouts.app')
 @section('panel')
+    @php
+        $fareSummary = $deposit->bookedTicket->fareSummary();
+        $hasValidatedPassengers = $fareSummary['validated_count'] > 0;
+        $passengerTypes = collect($deposit->bookedTicket->passenger_manifest ?: [])->map(fn ($entry) =>
+            ($entry['passenger_type'] ?? 'regular') === 'discounted' ? ($entry['discount_name'] ?? 'Discounted') : 'Regular'
+        )->unique()->implode(', ');
+    @endphp
     <div class="row mb-none-30 justify-content-center">
         <div class="col-xl-4 col-md-6 mb-30">
             <div class="card overflow-hidden box--shadow1">
@@ -64,7 +71,7 @@
                         </li>
                         <li class="list-group-item d-flex justify-content-between align-items-center">
                             @lang('Passenger Type')
-                            <span class="fw-bold">{{ getPassengerType($deposit) }}</span>
+                            <span class="fw-bold">{{ $passengerTypes ?: getPassengerType($deposit) }}</span>
                         </li>
                         <li class="list-group-item d-flex justify-content-between align-items-center">
                             @lang('Username')
@@ -87,8 +94,18 @@
                         </li>
                         <li class="list-group-item d-flex justify-content-between align-items-center">
                             @lang('Fare Amount')
-                            <span class="fw-bold">{{ showAmount($deposit->amount) }}</span>
+                            <span class="fw-bold">{{ showAmount($hasValidatedPassengers ? $fareSummary['fare'] : $deposit->amount) }}</span>
                         </li>
+                        @if ($hasValidatedPassengers)
+                            <li class="list-group-item d-flex justify-content-between align-items-center">
+                                @lang('Original Fare')
+                                <span class="fw-bold">{{ showAmount($fareSummary['original_fare']) }}</span>
+                            </li>
+                            <li class="list-group-item d-flex justify-content-between align-items-center">
+                                @lang('Validation Discount')
+                                <span class="fw-bold">{{ showAmount($fareSummary['discount_amount']) }}</span>
+                            </li>
+                        @endif
                         <li class="list-group-item d-flex justify-content-between align-items-center">
                             @lang('Payment Fee')
                             <span class="fw-bold">{{ showAmount($deposit->charge) }}</span>

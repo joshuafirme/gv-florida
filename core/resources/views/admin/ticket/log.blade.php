@@ -67,6 +67,18 @@
                                             $seatPassenger['contact_number'] ?? $item->user?->mobileNumber
                                         );
                                         $latestTransfer = $ticketSlip?->transactionEvents?->first();
+                                        $validation = $ticketSlip?->onlineValidation;
+                                        $fareSummary = $item->fareSummary();
+                                        $validationLabel = $ticketSlip
+                                            ? ($validation?->validated_at ? __('Validated') : __('Booked'))
+                                            : ($fareSummary['validated_count'] > 0
+                                                ? ($fareSummary['validated_count'] === $fareSummary['passenger_count'] ? __('Validated') : __('Partially Validated'))
+                                                : __('Booked'));
+                                        if (!$ticketSlip) {
+                                            $ticketOriginalFare = $fareSummary['original_fare'];
+                                            $ticketDiscount = $fareSummary['discount_amount'];
+                                            $ticketFare = $fareSummary['fare'];
+                                        }
                                         $transferAuthorization = $latestTransfer ? data_get($latestTransfer->snapshot, 'authorization', []) : [];
                                     @endphp
                                     <tr>
@@ -86,7 +98,7 @@
                                             <div><span class="text-muted">{{ __($item->pnr_number) }}</span></div>
                                             @if ($item->status == 1)
                                                 <span
-                                                    class="badge badge--success font-weight-normal text--samll">@lang('Booked')</span>
+                                                    class="badge badge--success font-weight-normal text--samll">{{ $validationLabel }}</span>
                                             @elseif($item->status == 2)
                                                 <span
                                                     class="badge badge--warning font-weight-normal text--samll">@lang('Pending')</span>

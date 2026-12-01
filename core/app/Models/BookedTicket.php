@@ -138,6 +138,23 @@ class BookedTicket extends Model
         return $this;
     }
 
+    public function fareSummary(): array
+    {
+        $manifest = collect($this->passenger_manifest ?: []);
+        $fare = $manifest->isNotEmpty() && $manifest->every(fn ($entry) => isset($entry['fare']))
+            ? (float) $manifest->sum('fare')
+            : (float) $this->sub_total;
+        $discount = (float) $manifest->sum('discount_amount');
+
+        return [
+            'original_fare' => round($fare + $discount, 2),
+            'discount_amount' => round($discount, 2),
+            'fare' => round($fare, 2),
+            'validated_count' => $manifest->filter(fn ($entry) => !empty($entry['validated_at']))->count(),
+            'passenger_count' => $manifest->count(),
+        ];
+    }
+
     public function slipSeriesNumbers()
     {
         return $this->hasMany(SlipSeriesNumber::class, 'booked_ticket_id');

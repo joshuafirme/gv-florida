@@ -253,14 +253,13 @@
         @php
             $passenger = $manifest->get((string) $slipSeries->seat, []);
             $validation = $slipSeries->onlineValidation;
-            $fare = (float) ($validation?->discount_id
+            $fare = (float) ($passenger['fare'] ?? ($validation?->discount_id
                 ? $validation->net_fare
-                : ($passenger['fare'] ?? $fallbackFare));
+                : $fallbackFare));
             $passengerName = trim((string) ($passenger['name'] ?? '')) ?: 'Guest';
-            $passengerType = $validation?->discount?->name
-                ?: (($passenger['passenger_type'] ?? 'regular') === 'discounted'
-                    ? ($passenger['discount_name'] ?? 'Discounted')
-                    : 'Regular');
+            $passengerType = ($passenger['passenger_type'] ?? 'regular') === 'discounted'
+                ? ($passenger['discount_name'] ?? 'Discounted')
+                : ($validation?->discount?->name ?: 'Regular');
             $authorizedBy = $isPendingPayment
                 ? ''
                 : ($payment?->processed_by_name ?: auth('admin')->user()?->name);

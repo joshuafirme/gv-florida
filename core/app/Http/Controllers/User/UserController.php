@@ -349,6 +349,7 @@ class UserController extends Controller
     private function ticketDisplayData(BookedTicket $ticket): array
     {
         $payment = $ticket->deposit;
+        $fareSummary = $ticket->fareSummary();
         $journeyPassed = false;
 
         try {
@@ -360,7 +361,9 @@ class UserController extends Controller
         }
 
         [$ticketStatus, $ticketTone] = match ((int) $ticket->status) {
-            Status::BOOKED_APPROVED => ['Booked', 'success'],
+            Status::BOOKED_APPROVED => [$fareSummary['validated_count'] > 0
+                ? ($fareSummary['validated_count'] === $fareSummary['passenger_count'] ? 'Validated' : 'Partially Validated')
+                : 'Booked', 'success'],
             Status::BOOKED_PENDING => $journeyPassed && (int) $payment?->status !== Status::PAYMENT_SUCCESS
                 ? ['Expired', 'warning']
                 : ['Pending', 'warning'],
@@ -389,7 +392,7 @@ class UserController extends Controller
             $paymentMethod = getPaynamicsPChannel($payment->pchannel, true);
         }
 
-        $fareAmount = (float) $ticket->sub_total;
+        $fareAmount = $fareSummary['fare'];
         $paymentFee = (float) ($payment?->charge ?? 0) * (float) ($payment?->rate ?: 1);
         $totalAmount = (float) ($payment?->final_amount ?? $fareAmount);
         $canAccessVoucher = ((int) $ticket->status === Status::BOOKED_APPROVED
@@ -441,6 +444,9 @@ class UserController extends Controller
             'payment_tone' => $paymentTone,
             'transaction_id' => $payment?->trx ?: '-',
             'fare_amount' => showAmount($fareAmount),
+            'original_fare' => showAmount($fareSummary['original_fare']),
+            'discount_amount' => showAmount($fareSummary['discount_amount']),
+            'passenger_names' => collect($ticket->passenger_manifest ?: [])->pluck('name')->filter()->implode(', ') ?: '-',
             'payment_fee' => showAmount($paymentFee),
             'total_amount' => showAmount($totalAmount),
             'qr_code_url' => filled($ticket->pnr_number)

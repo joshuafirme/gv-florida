@@ -255,6 +255,7 @@
                                         });
                                         $depositListKey = 'deposit-' . $deposit->id;
                                         $discountAmount = (float) ($deposit->userDiscount?->amount ?? 0);
+                                        $fareSummary = $ticket?->fareSummary();
                                         $gatewayName =
                                             $deposit->method_code >= 5000
                                                 ? __('Google Pay')
@@ -492,9 +493,16 @@
                                                     <span
                                                         class="pending-cell-meta">{{ trans_choice(':count ticket|:count tickets', $seatCount, ['count' => $seatCount]) }}</span>
                                                 @else
-                                                    Fare: {{ showAmount($deposit->amount) }}
-                                                    <div>Discount: {{ $deposit?->userDiscount?->amount ?: '-' }}</div>
-                                                    <div>Final Amount: {{ showAmount($deposit->final_amount) }}</div>
+                                                    @if (($fareSummary['validated_count'] ?? 0) > 0)
+                                                        <div>Original Fare: {{ showAmount($fareSummary['original_fare']) }}</div>
+                                                        <div>Discount: -{{ showAmount($fareSummary['discount_amount']) }}</div>
+                                                        <strong>Final Fare: {{ showAmount($fareSummary['fare']) }}</strong>
+                                                        <div>Original Payment: {{ showAmount($deposit->final_amount) }}</div>
+                                                    @else
+                                                        Fare: {{ showAmount($deposit->amount) }}
+                                                        <div>Discount: {{ $deposit?->userDiscount?->amount ?: '-' }}</div>
+                                                        <div>Final Amount: {{ showAmount($deposit->final_amount) }}</div>
+                                                    @endif
                                                 @endif
                                             </td>
                                             @if ($status == 'pending')

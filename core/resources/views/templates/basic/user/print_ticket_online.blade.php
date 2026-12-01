@@ -45,6 +45,11 @@
     );
     $discountAmount = max((float) ($payment?->userDiscount?->amount ?? 0), $manifestDiscount);
     $fareAmount = (float) ($payment?->amount ?? $ticket->sub_total ?? 0);
+    $fareSummary = $ticket->fareSummary();
+    if ($fareSummary['validated_count'] > 0) {
+        $fareAmount = $fareSummary['original_fare'];
+        $discountAmount = $fareSummary['discount_amount'];
+    }
     $paymentFee = (float) ($payment?->charge ?? 0);
     $totalPaid = (float) ($payment?->final_amount ?? max($fareAmount - $discountAmount + $paymentFee, 0));
     $gatewayName = trim((string) ($payment?->gateway?->name ?? ''));
@@ -443,6 +448,9 @@
                             <table class="money-row">
                                 <tr><td>Fare</td><td>{{ $money($fareAmount) }}</td></tr>
                                 <tr><td>Discount</td><td>-{{ $money($discountAmount) }}</td></tr>
+                                @if ($fareSummary['validated_count'] > 0)
+                                    <tr><td>Final Fare</td><td>{{ $money($fareSummary['fare']) }}</td></tr>
+                                @endif
                                 <tr><td>Payment fee</td><td>{{ $money($paymentFee) }}</td></tr>
                             </table>
                             <div class="total-row">

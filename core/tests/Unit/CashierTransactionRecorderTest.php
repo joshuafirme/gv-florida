@@ -8,6 +8,11 @@ use App\Models\CashierTransactionEvent;
 use App\Models\Deposit;
 use App\Models\OnlineTicketValidation;
 use App\Models\SlipSeriesNumber;
+use App\Models\Trip;
+use App\Models\Schedule;
+use App\Models\FleetType;
+use App\Models\VehicleRoute;
+use App\Models\Counter;
 use App\Services\CashierTransactionRecorder;
 use App\Services\TicketPassengerResolver;
 use Carbon\Carbon;
@@ -279,6 +284,47 @@ class CashierTransactionRecorderTest extends TestCase
         $this->assertSame(21, (int) $validation->booked_ticket_id);
         $this->assertSame(11, (int) $validation->deposit_id);
         $this->assertSame(21, (int) OnlineTicketValidation::findOrFail(50)->booked_ticket_id);
+    }
+
+    public function test_rebuilding_a_sale_after_validation_does_not_deduct_the_discount_twice(): void
+    {
+        $ticket = (new BookedTicket())->forceFill([
+            'id' => 20, 'unit_price' => 755, 'sub_total' => 605,
+            'pickup_point' => 1, 'dropping_point' => 2,
+            'date_of_journey' => '2026-12-02',
+            'passenger_manifest' => [[
+                'seat' => '1-D1', 'name' => 'Verified Passenger', 'passenger_type' => 'discounted',
+                'discount_name' => 'Senior Citizen', 'base_fare' => 755, 'discount_amount' => 150,
+                'fare' => 605, 'contact_number' => '09171234567',
+                'online_validation_id' => 10, 'validation_original_fare' => 755,
+            ]],
+        ]);
+        $route = new VehicleRoute(['name' => 'Test Route', 'route_stops' => [
+            ['counter_id' => 1, 'km_post' => 0], ['counter_id' => 2, 'km_post' => 100],
+        ]]);
+        $trip = (new Trip())->setRelation('route', $route)
+            ->setRelation('schedule', new Schedule(['start_from' => '17:00:00']))
+            ->setRelation('fleetType', new FleetType(['name' => 'Test Bus']));
+        $ticket->setRelation('trip', $trip);
+        $ticket->setRelation('pickup', new Counter(['name' => 'Origin']));
+        $ticket->setRelation('drop', new Counter(['name' => 'Destination']));
+        foreach (['user', 'deposit', 'paymentSourceDeposit'] as $relation) {
+            $ticket->setRelation($relation, null);
+        }
+        $slip = (new SlipSeriesNumber())->forceFill(['id' => 100677, 'seat' => '1-D1']);
+        $ticket->setRelation('slipSeriesNumbers', new \Illuminate\Database\Eloquent\Collection([$slip]));
+        $deposit = (new Deposit())->forceFill([
+            'id' => 10, 'status' => 1, 'processed_by_admin_id' => 1, 'completed_at' => '2026-12-01 09:00:00',
+        ]);
+        $deposit->setRelation('bookedTicket', $ticket);
+
+        (new CashierTransactionRecorder(new TicketPassengerResolver()))->recordSold($deposit);
+
+        $sale = CashierTransactionEvent::where('event_key', 'sold:10:100677')->firstOrFail();
+        $this->assertSame(755.0, (float) $sale->amount);
+        $this->assertSame(0.0, (float) $sale->discount_amount);
+        $this->assertSame(755.0, (float) $sale->snapshot['fare']);
+        $this->assertSame(605, $ticket->passenger_manifest[0]['fare']);
     }
 
     private function snapshot(string $date, string $seat, string $route): array
