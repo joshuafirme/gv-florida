@@ -141,7 +141,17 @@ class ReportController extends Controller
         $pageTitle = 'Daily Report';
         [$dateFrom, $dateTo, $period, $filters] = $this->dailyReportParameters($request);
         $date = $dateFrom;
-        $report = $dailyReportService->forPeriod($dateFrom, $dateTo, $filters);
+        $report = $dailyReportService->paginatedForPeriod(
+            $dateFrom, $dateTo, $filters,
+            $request->integer('per_page', DailyReportService::PAGE_SIZE),
+            $request->integer('page', 1)
+        );
+        $report['transactions']->appends(array_merge($filters, [
+            'period' => $period,
+            'date_from' => $dateFrom->format('Y-m-d'),
+            'date_to' => $dateTo->format('Y-m-d'),
+            'per_page' => $report['transactions']->perPage(),
+        ]));
 
         return view('admin.reports.daily', array_merge(
             compact('pageTitle', 'date', 'dateFrom', 'dateTo', 'period', 'filters'),
@@ -154,6 +164,14 @@ class ReportController extends Controller
         [$dateFrom, $dateTo, $period, $filters] = $this->dailyReportParameters($request);
         $date = $dateFrom;
         $report = $dailyReportService->forPeriod($dateFrom, $dateTo, $filters);
+        if ($report['summary']['transaction_count'] > DailyReportService::PDF_TRANSACTION_LIMIT) {
+            return to_route('admin.report.daily', array_merge($filters, [
+                'period' => $period,
+                'date_from' => $dateFrom->format('Y-m-d'),
+                'date_to' => $dateTo->format('Y-m-d'),
+            ]))->withNotify([['error', 'This report exceeds the ' . DailyReportService::PDF_TRANSACTION_LIMIT
+                . '-transaction PDF limit. Download CSV for the full report, or select a shorter period for PDF.']]);
+        }
         $filename = $this->reportFilename('daily-report', $dateFrom, $dateTo);
 
         return Pdf::setOptions($this->reportPdfOptions())
@@ -163,6 +181,50 @@ class ReportController extends Controller
             )
             ->setPaper('legal', 'landscape')
             ->stream($filename);
+    }
+
+    public function dailyCsv(Request $request, DailyReportService $dailyReportService)
+    {
+        [$dateFrom, $dateTo, , $filters] = $this->dailyReportParameters($request);
+        $report = $dailyReportService->forPeriod($dateFrom, $dateTo, $filters);
+        $filename = str_replace('.pdf', '.csv', $this->reportFilename('daily-report', $dateFrom, $dateTo));
+
+        return response()->streamDownload(function () use ($report, $dateFrom, $dateTo) {
+            $stream = fopen('php://output', 'w');
+            fwrite($stream, "\xEF\xBB\xBF");
+            $write = static function (array $row) use ($stream) {
+                $row = array_map(static fn ($value) => is_string($value) && preg_match('/^[=+\-@\t\r]/', $value)
+                    ? "'" . $value : $value, $row);
+                fputcsv($stream, $row, ',', '"', '');
+            };
+            $write(['Daily Collection Report', $dateFrom->format('Y-m-d'), $dateTo->format('Y-m-d')]);
+            foreach ($report['active_filter_labels'] as $label => $value) {
+                $write([$label, $value]);
+            }
+            foreach ($report['summary'] as $label => $amount) {
+                $write([ucwords(str_replace('_', ' ', $label)), $amount]);
+            }
+            $write([]);
+            $write(['Transaction Date & Time', 'Source', 'Reference No.', 'Processed By', 'Passenger',
+                'Passenger Type', 'ID Number', 'Travel Date', 'Departure Time', 'Trip Class', 'Route',
+                'Seat No.', 'KM Post', 'Drop-Off', 'Payment Method', 'Amount', 'Discount / Refund', 'Status', 'Reason']);
+            foreach ($report['transactions'] as $transaction) {
+                $adjustment = in_array($transaction->status, ['Discount Override', 'Refunded'], true)
+                    || ($transaction->status === 'Management Transferred' && (float) $transaction->amount < 0);
+                $write([
+                    $transaction->processed_at?->format('Y-m-d H:i:s'), $transaction->source, $transaction->reference_no,
+                    $transaction->processed_by_label, $transaction->passenger_name, $transaction->passenger_type,
+                    $transaction->passenger_id, $transaction->journey_date?->format('Y-m-d'), $transaction->departure_time,
+                    $transaction->trip_class, $transaction->trip_route, formatSeatLabel($transaction->seat_no),
+                    $transaction->km_post_label, $transaction->drop_off,
+                    $transaction->hasReportPaymentMovement() ? $transaction->payment_method : '',
+                    $transaction->hasReportPaymentMovement() ? (float) $transaction->amount : '',
+                    $adjustment ? -abs((float) $transaction->amount) : '',
+                    $transaction->status_label, $transaction->report_reason,
+                ]);
+            }
+            fclose($stream);
+        }, $filename, ['Content-Type' => 'text/csv; charset=UTF-8']);
     }
 
     private function dailyReportParameters(Request $request): array
@@ -176,6 +238,8 @@ class ReportController extends Controller
             'source' => 'nullable|string|max:30',
             'processed_by' => 'nullable|string|max:255',
             'payment_method' => 'nullable|string|max:100',
+            'per_page' => ['nullable', 'integer', Rule::in([25, 50, 100])],
+            'page' => 'nullable|integer|min:1',
         ]));
 
         [$dateFrom, $dateTo, $period] = $this->resolveReportPeriod($validated);

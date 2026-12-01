@@ -5,10 +5,15 @@ namespace App\Services;
 use App\Models\CashierTransactionEvent;
 use App\Support\BusinessTime;
 use Carbon\CarbonInterface;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Collection;
+use Illuminate\Support\LazyCollection;
 
 class DailyReportService
 {
+    public const PAGE_SIZE = 50;
+    public const PDF_TRANSACTION_LIMIT = 2000;
+
     private const ACTIVITY_STATUSES = [
         'sold' => 'Sold',
         'rebooked' => 'Rebooked',
@@ -40,26 +45,78 @@ class DailyReportService
         CarbonInterface $dateTo,
         array $filters = []
     ): array {
+        return $this->buildReport($dateFrom, $dateTo, $filters);
+    }
+
+    public function paginatedForPeriod(
+        CarbonInterface $dateFrom,
+        CarbonInterface $dateTo,
+        array $filters = [],
+        int $perPage = self::PAGE_SIZE,
+        int $page = 1
+    ): array {
+        return $this->buildReport($dateFrom, $dateTo, $filters, max(1, min($perPage, 100)), max($page, 1));
+    }
+
+    private function buildReport(
+        CarbonInterface $dateFrom,
+        CarbonInterface $dateTo,
+        array $filters,
+        ?int $perPage = null,
+        int $page = 1
+    ): array {
         $periodStart = BusinessTime::parse($dateFrom)->startOfDay();
         $periodEnd = BusinessTime::parse($dateTo)->endOfDay();
         $this->transactionRecorder->backfillAllForPeriod($periodStart, $periodEnd);
-
-        $allTransactions = CashierTransactionEvent::query()
+        $filters = $this->normalizeFilters($filters);
+        $query = CashierTransactionEvent::query()
             ->bookingTransactions()
+            ->reportableForPeriod($periodStart, $periodEnd)
+            ->leftJoin('admins as report_admins', 'report_admins.id', '=', 'cashier_transaction_events.admin_id');
+        $processorLabel = $this->processorLabelSql($query);
+
+        // Only distinct filter values and grouped totals are loaded for the full period.
+        $optionRows = (clone $query)->select('cashier_transaction_events.admin_id')
+            ->selectRaw("{$processorLabel} AS processed_by_label")
+            ->selectRaw("TRIM(COALESCE(cashier_transaction_events.source, '')) AS source")
+            ->selectRaw("TRIM(COALESCE(cashier_transaction_events.payment_method, '')) AS payment_method")
+            ->distinct()->toBase()->get();
+        $filterOptions = $this->filterOptions($optionRows);
+        $this->applyFilters($query, $filters, $processorLabel);
+        $aggregates = (clone $query)
+            ->select('cashier_transaction_events.status', 'cashier_transaction_events.admin_id')
+            ->selectRaw("{$processorLabel} AS processed_by_label")
+            ->selectRaw("TRIM(COALESCE(cashier_transaction_events.source, '')) AS source")
+            ->selectRaw('COUNT(*) AS event_count, SUM(amount) AS amount, SUM(discount_amount) AS discount_amount,
+                SUM(surcharge_amount) AS surcharge_amount,
+                SUM(CASE WHEN amount > 0 THEN amount ELSE 0 END) AS positive_amount,
+                SUM(CASE WHEN amount < 0 THEN amount ELSE 0 END) AS negative_amount')
+            ->groupBy('cashier_transaction_events.status', 'cashier_transaction_events.admin_id')
+            ->groupByRaw($processorLabel)
+            ->groupByRaw("TRIM(COALESCE(cashier_transaction_events.source, ''))")
+            ->toBase()->get();
+        $report = $this->compileAggregates($aggregates);
+        $query->select('cashier_transaction_events.*')
             ->with([
                 'admin:id,name,username',
                 'bookedTicket.trip.route',
                 'bookedTicket.drop',
             ])
-            ->reportableForPeriod($periodStart, $periodEnd)
             ->orderByRaw("CASE WHEN reference_no IS NULL OR reference_no = '' THEN 1 ELSE 0 END")
             ->orderBy('reference_no')
-            ->orderBy('id')
-            ->get();
-        $this->dashboardService->applyDynamicKmPosts($allTransactions);
-        $filters = $this->normalizeFilters($filters);
-        $filterOptions = $this->filterOptions($allTransactions);
-        $transactions = $this->filterTransactions($allTransactions, $filters);
+            ->orderBy('cashier_transaction_events.id');
+        if ($perPage !== null) {
+            $transactions = $query->paginate($perPage, ['cashier_transaction_events.*'], 'page', $page, $report['summary']['transaction_count']);
+            $this->dashboardService->applyDynamicKmPosts($transactions->getCollection());
+        } else {
+            $transactions = LazyCollection::make(function () use ($query) {
+                foreach ($query->lazy(200)->chunk(200) as $batch) {
+                    foreach ($this->dashboardService->applyDynamicKmPosts(collect($batch->all())) as $transaction) {
+                        yield $transaction;
+                    }
+                }
+            });
+        }
 
         return array_merge(
             [
@@ -68,8 +125,62 @@ class DailyReportService
                 'filter_options' => $filterOptions,
                 'active_filter_labels' => $this->activeFilterLabels($filters, $filterOptions),
             ],
-            $this->compile($transactions)
+            $report
         );
+    }
+
+    private function processorLabelSql(Builder $query): string
+    {
+        $snapshotLabel = $query->getQuery()->getGrammar()->wrap('cashier_transaction_events.snapshot->processed_by');
+
+        return "COALESCE(NULLIF(TRIM(report_admins.name), ''), NULLIF(TRIM(report_admins.username), ''),
+            NULLIF(TRIM({$snapshotLabel}), ''), CASE cashier_transaction_events.source
+            WHEN 'Online' THEN 'Online' WHEN 'Kiosk' THEN 'Kiosk' ELSE 'Counter' END)";
+    }
+
+    private function applyFilters(Builder $query, array $filters, string $processorLabel): void
+    {
+        foreach (['transaction_type' => 'status', 'source' => 'source', 'payment_method' => 'payment_method'] as $filter => $column) {
+            if ($filters[$filter] !== '') {
+                $query->whereRaw("LOWER(TRIM(cashier_transaction_events.{$column})) = LOWER(?)", [$filters[$filter]]);
+            }
+        }
+
+        if (str_starts_with($filters['processed_by'], 'admin:') && ctype_digit(substr($filters['processed_by'], 6))) {
+            $query->where('cashier_transaction_events.admin_id', (int) substr($filters['processed_by'], 6));
+        } elseif (str_starts_with($filters['processed_by'], 'channel:')) {
+            $query->whereNull('cashier_transaction_events.admin_id')
+                ->whereRaw("{$processorLabel} = ?", [substr($filters['processed_by'], 8)]);
+        } elseif ($filters['processed_by'] !== '') {
+            $query->whereRaw('1 = 0');
+        }
+    }
+
+    private function compileAggregates(Collection $aggregates): array
+    {
+        $cashiers = $aggregates->groupBy(fn ($row) => $this->processedByKey($row))
+            ->map(fn (Collection $rows) => [
+                'cashier' => $this->processedByLabel($rows->first()) ?: 'Unassigned',
+                'summary' => $this->dashboardService->summarizeAggregates($rows),
+            ])->sortBy(fn ($row) => strtolower($row['cashier']))->values();
+        $channels = $aggregates->where('status', 'Sold')
+            ->groupBy(fn ($row) => $row->source ?: 'Unspecified')
+            ->map(fn (Collection $rows, string $channel) => [
+                'channel' => $channel,
+                'tickets' => (int) $rows->sum('event_count'),
+                'amount' => (float) $rows->sum('amount'),
+            ])->sortBy(fn ($row) => strtolower($row['channel']))->values();
+        $activity = collect(self::ACTIVITY_STATUSES)->mapWithKeys(fn ($status, $key) => [
+            $key => (int) $aggregates->where('status', $status)->sum('event_count'),
+        ])->all();
+        $activity['transfers'] = (int) $aggregates->whereIn('status', TicketTransferService::TRANSACTION_STATUSES)->sum('event_count');
+
+        return [
+            'summary' => $this->dashboardService->summarizeAggregates($aggregates),
+            'cashier_collections' => $cashiers,
+            'channel_collections' => $channels,
+            'activity' => $activity,
+        ];
     }
 
     public function filterTransactions(Collection $transactions, array $filters): Collection
