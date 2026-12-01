@@ -46,6 +46,13 @@ class CashierTransactionRecorder
 
         foreach ($ticket->slipSeriesNumbers as $slip) {
             $snapshot = $this->ticketSnapshot($ticket, $slip);
+            $passenger = $this->passengerResolver->forSeat($ticket, (string) $slip->seat);
+            if (!empty($passenger['entry']['online_validation_id'])) {
+                // The validation discount has its own event; preserve the original sale.
+                $snapshot['fare'] = (float) $passenger['entry']['validation_original_fare'];
+                $snapshot['base_fare'] = $snapshot['fare'];
+                $snapshot['discount_amount'] = 0;
+            }
             $soldEvent = $this->store(
                 "sold:{$deposit->id}:{$slip->id}",
                 $deposit->processed_by_admin_id ? (int) $deposit->processed_by_admin_id : null,

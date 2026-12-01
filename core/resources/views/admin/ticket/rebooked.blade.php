@@ -49,6 +49,10 @@
                                         </td>
                                         <td data-label="Fare">
                                             <strong>{{ showAmount($event['fare']) }}</strong>
+                                            @if ($event['discount_amount'] > 0)
+                                                <span class="rebooked-meta">Original: {{ showAmount($event['original_fare']) }}</span>
+                                                <span class="rebooked-meta">Discount: -{{ showAmount($event['discount_amount']) }}</span>
+                                            @endif
                                             <span class="rebooked-meta">1 ticket</span>
                                         </td>
                                         <td data-label="Passenger">

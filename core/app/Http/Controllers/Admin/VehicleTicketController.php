@@ -791,7 +791,7 @@ class VehicleTicketController extends Controller
             'search' => 'nullable|string|max:255',
             'travel_date' => 'nullable|date',
             'route_id' => 'nullable|integer|exists:vehicle_routes,id',
-            'status' => 'nullable|in:booked,rebooked,seat_changed,refunded,cancelled,voided,pending,expired,rejected',
+            'status' => 'nullable|in:booked,validated,rebooked,seat_changed,refunded,cancelled,voided,pending,expired,rejected',
         ]);
 
         $pageTitle = 'All Tickets';
@@ -875,6 +875,7 @@ class VehicleTicketController extends Controller
                 ]);
             })
             ->with([
+                'onlineValidation.validator:id,name,username',
                 'bookedTicket.trip.schedule',
                 'bookedTicket.trip.fleetType',
                 'bookedTicket.pickup',
@@ -1016,6 +1017,7 @@ class VehicleTicketController extends Controller
 
         return $query
             ->with([
+                'onlineValidation.validator:id,name,username',
                 'refund.processedBy:id,name,username',
                 'refund.authorizedBy:id,name,username',
                 'cancellation.processedBy:id,name,username',
@@ -1177,6 +1179,16 @@ class VehicleTicketController extends Controller
         }
 
         match ($status) {
+            'validated' => $query
+                ->whereDoesntHave('voidRecord')
+                ->whereDoesntHave('refund')
+                ->whereDoesntHave('cancellation')
+                ->where('all_ticket_bookings.status', Status::BOOKED_APPROVED)
+                ->whereHas('onlineValidation', fn ($validation) => $validation
+                    ->whereNotNull('validated_at')
+                    ->whereDoesntHave('slipSeriesNumber.transactionEvents', fn ($event) => $event
+                        ->whereIn('status', [CashierTransactionEvent::STATUS_REBOOKED, CashierTransactionEvent::STATUS_SEAT_CHANGED])
+                        ->whereColumn('processed_at', '>', 'online_ticket_validations.validated_at'))),
             'voided' => $query->whereHas('voidRecord'),
             'refunded' => $query
                 ->whereDoesntHave('voidRecord')
@@ -1199,6 +1211,7 @@ class VehicleTicketController extends Controller
                 ->whereDoesntHave('voidRecord')
                 ->whereDoesntHave('refund')
                 ->whereDoesntHave('cancellation')
+                ->whereDoesntHave('onlineValidation', fn ($validation) => $validation->whereNotNull('validated_at'))
                 ->whereDoesntHave('transactionEvents', fn ($eventQuery) => $eventQuery->whereIn('status', [
                     CashierTransactionEvent::STATUS_REBOOKED,
                     CashierTransactionEvent::STATUS_SEAT_CHANGED,
@@ -1228,11 +1241,15 @@ class VehicleTicketController extends Controller
         $ticket = $slip->bookedTicket;
         $rebooking = $slip->transactionEvents->first();
         $passenger = app(\App\Services\TicketPassengerResolver::class)->forSeat($ticket, (string) $slip->seat);
+        $validation = $slip->onlineValidation;
+        $isValidated = $validation?->validated_at
+            && (!$rebooking || $validation->validated_at->gte($rebooking->processed_at));
 
         $status = match (true) {
             (bool) $slip->voidRecord => 'Voided',
             (bool) $slip->refund => 'Refunded',
             (bool) $slip->cancellation => 'Cancelled',
+            $isValidated && (int) $ticket->status === Status::BOOKED_APPROVED => 'Validated',
             (bool) $rebooking => $rebooking->status,
             $ticket->status === Status::BOOKED_APPROVED => 'Booked',
             $ticket->status === Status::BOOKED_PENDING => 'Pending',
@@ -1249,11 +1266,13 @@ class VehicleTicketController extends Controller
             'Refunded' => $slip->refund,
             'Cancelled' => $slip->cancellation,
             'Rebooked', 'Seat Changed' => $rebooking,
+            'Validated' => $validation,
             default => null,
         };
         $processedBy = match ($status) {
             'Voided', 'Refunded', 'Cancelled' => $statusRecord?->processedBy,
             'Rebooked', 'Seat Changed' => $rebooking?->admin,
+            'Validated' => $validation?->validator,
             default => $ticket->approvedBy,
         };
         $authorizedBy = in_array($status, ['Voided', 'Refunded', 'Cancelled'], true)
@@ -1275,6 +1294,8 @@ class VehicleTicketController extends Controller
             'route' => trim(($ticket->pickup?->name ?: '') . ' - ' . ($ticket->drop?->name ?: ''), ' -') ?: '-',
             'seat' => formatSeatLabel($slip->seat),
             'fare' => $this->ticketFare($ticket, $slip),
+            'original_fare' => (float) ($passenger['entry']['base_fare'] ?? $ticket->unit_price),
+            'discount_amount' => (float) ($passenger['entry']['discount_amount'] ?? 0),
             'passenger_name' => $passenger['name'],
             'passenger_type' => $passenger['type'],
             'passenger_id' => $passenger['id_number'],
@@ -1289,7 +1310,7 @@ class VehicleTicketController extends Controller
                 ?: ($rebooking?->snapshot['authorized_by_name'] ?? $rebooking?->snapshot['authorized_by'] ?? null),
             'status' => $status,
             'reason' => $statusRecord?->reason,
-            'updated_at' => ($statusRecord?->processed_at ?? $statusRecord?->created_at ?? $slip->updated_at)?->format('M d, Y g:i A'),
+            'updated_at' => ($statusRecord?->validated_at ?? $statusRecord?->processed_at ?? $statusRecord?->created_at ?? $slip->updated_at)?->format('M d, Y g:i A'),
             'actions' => $this->allTicketActions($slip, $status),
         ];
     }
@@ -1315,7 +1336,7 @@ class VehicleTicketController extends Controller
         ]);
 
         $actions = match ($status) {
-            'Booked' => [
+            'Booked', 'Validated' => [
                 [
                     'label' => 'Reservation slip',
                     'icon' => 'fa-solid fa-receipt',
@@ -1471,7 +1492,10 @@ class VehicleTicketController extends Controller
             'bookedTicket.trip.schedule:id,start_from',
             'bookedTicket.trip.fleetType:id,name',
             'slipSeriesNumber:id,booked_ticket_id,seat',
-            'slipSeriesNumber.bookedTicket:id,status',
+            'slipSeriesNumber.bookedTicket',
+            'slipSeriesNumber.bookedTicket.user',
+            'slipSeriesNumber.bookedTicket.deposit.userDiscount',
+            'slipSeriesNumber.bookedTicket.paymentSourceDeposit.userDiscount',
             'slipSeriesNumber.refund:id,slip_series_number_id',
             'slipSeriesNumber.cancellation:id,slip_series_number_id',
             'slipSeriesNumber.voidRecord:id,slip_series_number_id',
@@ -1528,6 +1552,9 @@ class VehicleTicketController extends Controller
         $currentPassenger = $currentTicket && $slip
             ? app(TicketPassengerResolver::class)->forSeat($currentTicket, (string) $slip->seat)
             : null;
+        $validatedPassenger = !empty($currentPassenger['entry']['online_validation_id'])
+            ? $currentPassenger
+            : null;
 
         return [
             'id' => $event->id,
@@ -1541,11 +1568,13 @@ class VehicleTicketController extends Controller
             'trip_route' => $event->trip_route ?: ($snapshot['trip_route'] ?? '-'),
             'seat' => $event->seat_no
                 ?: ($snapshot['seat_no'] ?? $event->slipSeriesNumber?->seat ?? '-'),
-            'fare' => round($fare, 2),
+            'fare' => round((float) ($validatedPassenger['entry']['fare'] ?? $fare), 2),
+            'original_fare' => (float) ($validatedPassenger['entry']['base_fare'] ?? $baseFare),
+            'discount_amount' => (float) ($validatedPassenger['entry']['discount_amount'] ?? $discount),
             'ticket_count' => 1,
-            'passenger_name' => $event->passenger_name ?: ($snapshot['passenger_name'] ?? 'Guest'),
-            'passenger_type' => $event->passenger_type ?: ($snapshot['passenger_type'] ?? 'Regular'),
-            'passenger_id' => $event->passenger_id ?: ($snapshot['passenger_id'] ?? null),
+            'passenger_name' => $validatedPassenger['name'] ?? ($event->passenger_name ?: ($snapshot['passenger_name'] ?? 'Guest')),
+            'passenger_type' => $validatedPassenger['type'] ?? ($event->passenger_type ?: ($snapshot['passenger_type'] ?? 'Regular')),
+            'passenger_id' => $validatedPassenger['id_number'] ?? ($event->passenger_id ?: ($snapshot['passenger_id'] ?? null)),
             'passenger_contact' => $snapshot['passenger_contact']
                 ?? $currentPassenger['contact_number']
                 ?? null,
@@ -3336,6 +3365,7 @@ class VehicleTicketController extends Controller
                 $ticket->is_rebooked = 1;
             }
             $this->replacePassengerManifestSeats($ticket, $oldSeats, $requestedSeats);
+            $ticket->sub_total = $ticket->fareSummary()['fare'];
             $ticket->save();
 
             return $ticket->fresh([
@@ -3370,6 +3400,9 @@ class VehicleTicketController extends Controller
             }
 
             $this->movePassengerManifest($ticket, $newTicket, $oldSeats, $requestedSeats);
+
+            $newTicket->sub_total = $newTicket->fareSummary()['fare'];
+            $newTicket->save();
 
             $this->syncTicketSeats($ticket);
             $this->syncRebookingFlag($ticket);
@@ -3423,7 +3456,12 @@ class VehicleTicketController extends Controller
 
         $ticket->seats = $seats;
         $ticket->ticket_count = count($seats);
-        $ticket->sub_total = count($seats) * (float) $ticket->unit_price;
+        $resolver = app(TicketPassengerResolver::class);
+        $ticket->sub_total = collect($seats)->sum(function ($seat) use ($ticket, $resolver) {
+            $passenger = $resolver->forSeat($ticket, (string) $seat);
+
+            return (float) ($passenger['entry']['fare'] ?? $ticket->unit_price);
+        });
         $ticket->save();
     }
 

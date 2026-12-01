@@ -31,6 +31,7 @@
                         <div><span>@lang('Destination')</span><strong data-ticket-detail="destination">-</strong></div>
                         <div><span>@lang('Seat(s)')</span><strong data-ticket-detail="seats">-</strong></div>
                         <div><span>@lang('Contact Number')</span><strong data-ticket-detail="contact_numbers">-</strong></div>
+                        <div><span>@lang('Passenger Name(s)')</span><strong data-ticket-detail="passenger_names">-</strong></div>
                         <div><span>@lang('Ticket Status')</span><strong><span id="ticketModalTicketStatus" class="ticket-status">-</span></strong></div>
                     </div>
                 </section>
@@ -40,8 +41,10 @@
                         <div><span>@lang('Transaction ID')</span><strong data-ticket-detail="transaction_id">-</strong></div>
                         <div><span>@lang('Payment Channel')</span><strong data-ticket-detail="payment_method">-</strong></div>
                         <div><span>@lang('Fare Amount')</span><strong data-ticket-detail="fare_amount">-</strong></div>
+                        <div><span>@lang('Original Fare')</span><strong data-ticket-detail="original_fare">-</strong></div>
+                        <div><span>@lang('Discount')</span><strong data-ticket-detail="discount_amount">-</strong></div>
                         <div><span>@lang('Payment Fee')</span><strong data-ticket-detail="payment_fee">-</strong></div>
-                        <div class="ticket-detail-total"><span>@lang('Total Amount')</span><strong data-ticket-detail="total_amount">-</strong></div>
+                        <div class="ticket-detail-total"><span>@lang('Original Payment')</span><strong data-ticket-detail="total_amount">-</strong></div>
                         <div><span>@lang('Status')</span><strong><span id="ticketModalPaymentStatus" class="ticket-status">-</span></strong></div>
                     </div>
                 </section>

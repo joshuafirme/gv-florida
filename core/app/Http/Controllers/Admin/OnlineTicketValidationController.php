@@ -11,6 +11,7 @@ use App\Models\SlipSeriesNumber;
 use App\Services\CashierTransactionRecorder;
 use App\Services\BookingNotificationService;
 use App\Services\FareDiscountService;
+use App\Services\OnlineTicketValidationSyncService;
 use App\Services\TransactionAuthorizationService;
 use App\Support\BusinessTime;
 use Carbon\Carbon;
@@ -195,6 +196,11 @@ class OnlineTicketValidationController extends Controller
                 $this->transactionRecorder->recordOnlineValidation($record->fresh());
             } elseif ($record->isDirty(['booked_ticket_id', 'deposit_id'])) {
                 $record->save();
+            }
+
+            $ticket = app(OnlineTicketValidationSyncService::class)->synchronize($record);
+            if ($ticket) {
+                $record->setRelation('bookedTicket', $ticket);
             }
 
             return $record;
@@ -397,9 +403,17 @@ class OnlineTicketValidationController extends Controller
         $validation = $slip->onlineValidation;
         $contact = $this->passengerContact($ticket, $slip);
         $snapshot = $this->transactionRecorder->ticketSnapshotFor($ticket, $slip);
-        $originalFare = (float) ($validation?->original_fare ?: ($snapshot['fare'] ?? 0));
+        $originalFare = (float) ($validation?->original_fare ?? ($snapshot['fare'] ?? 0));
         $discountAmount = (float) ($validation?->discount_amount ?? 0);
-        $netFare = (float) ($validation?->net_fare ?: max($originalFare - $discountAmount, 0));
+        $netFare = (float) ($validation?->net_fare ?? max($originalFare - $discountAmount, 0));
+        $synchronized = $validation?->validated_at && collect($ticket->passenger_manifest ?: [])->contains(
+            fn ($entry) => (int) ($entry['online_validation_id'] ?? 0) === (int) $validation->id
+        );
+        if ($synchronized) {
+            $originalFare = (float) ($snapshot['base_fare'] ?? $originalFare);
+            $discountAmount = (float) ($snapshot['discount_amount'] ?? $discountAmount);
+            $netFare = (float) ($snapshot['fare'] ?? $netFare);
+        }
         $journeyDate = $ticket->date_of_journey
             ? Carbon::parse($ticket->date_of_journey)->format('M j, Y')
             : '-';
@@ -412,10 +426,13 @@ class OnlineTicketValidationController extends Controller
             'reference_no' => (string) $slip->id,
             'request_no' => $payment?->trx ?: '-',
             'pnr' => $ticket->pnr_number ?: '-',
-            'passenger_name' => $validation?->passenger_name ?: ($snapshot['passenger_name'] ?? 'Guest'),
+            'passenger_name' => $synchronized ? ($snapshot['passenger_name'] ?? 'Guest')
+                : ($validation?->passenger_name ?: ($snapshot['passenger_name'] ?? 'Guest')),
             'booking_passenger_name' => $this->providedPassengerName($snapshot['passenger_name'] ?? null),
-            'passenger_type' => $validation?->discount?->name ?: ($snapshot['passenger_type'] ?? 'Regular'),
-            'passenger_id' => $validation?->passenger_id ?: ($snapshot['passenger_id'] ?? null),
+            'passenger_type' => $synchronized ? ($snapshot['passenger_type'] ?? 'Regular')
+                : ($validation?->discount?->name ?: ($snapshot['passenger_type'] ?? 'Regular')),
+            'passenger_id' => $synchronized ? ($snapshot['passenger_id'] ?? null)
+                : ($validation?->passenger_id ?: ($snapshot['passenger_id'] ?? null)),
             'passenger_email' => $contact['email'],
             'passenger_phone' => $contact['phone'],
             'journey_date' => $journeyDate,

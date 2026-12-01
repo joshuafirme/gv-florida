@@ -34,7 +34,7 @@
                 <label for="ticketStatus">Status</label>
                 <select id="ticketStatus" name="status">
                     <option value="">All Statuses</option>
-                    @foreach (['booked' => 'Booked', 'rebooked' => 'Rebooked', 'seat_changed' => 'Seat Changed', 'refunded' => 'Refunded', 'cancelled' => 'Cancelled', 'voided' => 'Voided', 'pending' => 'Pending', 'expired' => 'Expired', 'rejected' => 'Rejected'] as $option => $label)
+                    @foreach (['booked' => 'Booked', 'validated' => 'Validated', 'rebooked' => 'Rebooked', 'seat_changed' => 'Seat Changed', 'refunded' => 'Refunded', 'cancelled' => 'Cancelled', 'voided' => 'Voided', 'pending' => 'Pending', 'expired' => 'Expired', 'rejected' => 'Rejected'] as $option => $label)
                         <option value="{{ $option }}" @selected($status === $option)>{{ $label }}</option>
                     @endforeach
                 </select>
@@ -95,7 +95,13 @@
                                     <small>{{ $ticket['route'] }}</small>
                                 </td>
                                 <td data-label="Seat No."><strong>{{ $ticket['seat'] }}</strong></td>
-                                <td data-label="Fare"><strong>{{ showAmount($ticket['fare']) }}</strong></td>
+                                <td data-label="Fare">
+                                    <strong>{{ showAmount($ticket['fare']) }}</strong>
+                                    @if ($ticket['discount_amount'] > 0)
+                                        <small>Original: {{ showAmount($ticket['original_fare']) }}</small>
+                                        <small>Discount: -{{ showAmount($ticket['discount_amount']) }}</small>
+                                    @endif
+                                </td>
                                 <td data-label="Passenger">
                                     <strong>{{ $ticket['passenger_name'] }}</strong>
                                     <small>{{ $ticket['passenger_type'] }}</small>
@@ -295,7 +301,8 @@
             white-space: nowrap;
         }
 
-        .all-ticket-status--booked { background: #eaf8f0; border-color: #b9e4ca; color: #087947; }
+        .all-ticket-status--booked,
+        .all-ticket-status--validated { background: #eaf8f0; border-color: #b9e4ca; color: #087947; }
         .all-ticket-status--rebooked,
         .all-ticket-status--seat-changed { background: #eaf5fc; border-color: #bddff2; color: #12689e; }
         .all-ticket-status--refunded,
