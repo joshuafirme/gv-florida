@@ -25,7 +25,7 @@
                         'message' => 'Your payment is pending confirmation.',
                         'payment_channel' => $paymentMethod ?: 'Paynamics',
                         'pay_reference' => null,
-                        'request_id' => $deposit->trx,
+                        'request_id' => $deposit->providerRequestId(),
                         'response_code' => null,
                         'timestamp' => formatDate($deposit->updated_at, true),
                         'instructions' => null,
@@ -34,9 +34,15 @@
                 <div class="done-icon {{ $isPaid ? 'is-paid' : '' }}" id="paymentStatusIcon">
                     <i class="las {{ $isPaid ? 'la-check' : 'la-clock' }}"></i>
                 </div>
-                @if ($isPaid)
+                @if ($isPaid && $deposit->booking_review_reason)
+                    <h3 id="paymentStatusTitle">Payment Received &mdash; Booking Requires Assistance</h3>
+                    <p id="paymentStatusMessage">{{ $deposit->booking_review_reason }} Do not pay again. Your PNR is {{ $ticket->pnr_number }}.</p>
+                @elseif ($isPaid)
                     <h3 id="paymentStatusTitle">Payment Successful &mdash; {{ $seatCount }} {{ $seatWord }} Confirmed</h3>
                     <p id="paymentStatusMessage">Your payment has been confirmed. Present this voucher at the <strong>Cashier Window</strong> for ticket issuance or verification.</p>
+                @elseif ($deposit->requiresPaynamicsReconciliation())
+                    <h3 id="paymentStatusTitle">Payment Under Review</h3>
+                    <p id="paymentStatusMessage">{{ \App\Services\PaynamicsPaymentService::RECONCILIATION_MESSAGE }}</p>
                 @elseif ($isPaynamicsPayment)
                     <h3 id="paymentStatusTitle">Online Payment Pending &mdash; {{ $seatCount }} {{ $seatWord }} Reserved</h3>
                     <p id="paymentStatusMessage">Your booking is reserved while Paynamics confirms the payment. Follow the payment instructions below when applicable.</p>
@@ -630,6 +636,13 @@
                         isReloading = true;
                         setLiveStatus('Payment confirmed. Updating your voucher...', 'connected');
                         window.location.reload();
+                        return;
+                    }
+
+                    if (payload.state === 'review') {
+                        setText('paymentStatusTitle', 'Payment Under Review');
+                        setText('paymentStatusMessage', details.message, 'Please contact support with your PNR. Do not pay again.');
+                        setLiveStatus('Payment requires manual reconciliation.', 'error');
                         return;
                     }
 

@@ -8,6 +8,11 @@
     @php
         $state = $callbackState ?? 'failed';
         $stateMeta = match ($state) {
+            'review' => [
+                'icon' => 'la-exclamation-circle',
+                'title' => 'Payment Under Review',
+                'copy' => \App\Services\PaynamicsPaymentService::RECONCILIATION_MESSAGE,
+            ],
             'pending' => [
                 'icon' => 'la-clock',
                 'title' => 'Payment Pending',
@@ -113,7 +118,7 @@
                             <i class="las la-file-invoice"></i>
                             View Booking Voucher
                         </a>
-                    @elseif ($ticket)
+                    @elseif ($ticket && $state !== 'review' && !$deposit->requiresPaynamicsReconciliation())
                         <a class="paynamics-result__primary" href="{{ $retryUrl }}">
                             <i class="las la-credit-card"></i>
                             Choose Payment Method

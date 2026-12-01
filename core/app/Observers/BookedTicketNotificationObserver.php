@@ -34,14 +34,18 @@ class BookedTicketNotificationObserver
                 return;
             }
 
-            app(BookingNotificationService::class)->send(
-                $freshTicket,
-                'booking_updated',
-                "ticket-status:{$ticketId}:{$status}:{$version}",
-                null,
-                null,
-                $intro
-            );
+            try {
+                app(BookingNotificationService::class)->send(
+                    $freshTicket,
+                    'booking_updated',
+                    "ticket-status:{$ticketId}:{$status}:{$version}",
+                    null,
+                    null,
+                    $intro
+                );
+            } catch (\Throwable $exception) {
+                report($exception);
+            }
         };
 
         DB::transactionLevel() > 0 ? DB::afterCommit($callback) : $callback();

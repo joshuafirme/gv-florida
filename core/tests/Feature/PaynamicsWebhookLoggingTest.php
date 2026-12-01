@@ -49,6 +49,7 @@ class PaynamicsWebhookLoggingTest extends TestCase
         });
 
         Storage::fake('local');
+        (require database_path('migrations/2026_12_01_000001_track_paynamics_payment_attempts.php'))->up();
     }
 
     public function test_it_logs_and_links_an_incoming_webhook_before_returning_success(): void

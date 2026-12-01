@@ -1,11 +1,24 @@
 @extends('admin.layouts.app')
 @section('panel')
+    @if ((int) $deposit->status !== \App\Constants\Status::PAYMENT_SUCCESS && $deposit->requiresPaynamicsReconciliation())
+        <div class="alert alert-warning" role="alert">
+            <strong>@lang('Payment requires manual reconciliation.')</strong>
+            @lang('The passenger may already have been charged. Do not collect another payment until settlement is verified.')
+            @include('admin.deposit.partials.reconciliation')
+        </div>
+    @endif
+    @if ($deposit->booking_review_reason)
+        <div class="alert alert-warning" role="alert">
+            <strong>@lang('Payment received. Booking requires review.')</strong>
+            {{ $deposit->booking_review_reason }}
+        </div>
+    @endif
     <div class="row mb-none-30 justify-content-center">
         <div class="col-xl-4 col-md-6 mb-30">
             <div class="card overflow-hidden box--shadow1">
                 <div class="card-body">
                     <h5 class="mb-20 text-muted">@lang('Deposit Via') @if ($deposit->method_code < 5000)
-                            {{ __(@$deposit->gateway->name) }}
+                            {{ __($deposit->gateway?->name ?: 'Not selected') }}
                         @else
                             @lang('Google Pay')
                         @endif
@@ -79,7 +92,7 @@
                             @lang('Method')
                             <span class="fw-bold">
                                 @if ($deposit->method_code < 5000)
-                                    {{ __(@$deposit->gateway->name) }}
+                                    {{ __($deposit->gateway?->name ?: 'Not selected') }}
                                 @else
                                     @lang('Google Pay')
                                 @endif
@@ -140,7 +153,7 @@
                 </div>
             </div>
         </div>
-        @if ($details || $deposit->status == Status::PAYMENT_PENDING)
+        @if ($details || ($deposit->status == Status::PAYMENT_PENDING && blank($deposit->pchannel)))
             <div class="col-xl-8 col-md-6 mb-30">
                 <div class="card overflow-hidden box--shadow1">
                     <div class="card-body">
@@ -239,6 +252,42 @@
             </div>
         @endif
     </div>
+
+    @if ($deposit->paynamicsAttempts->isNotEmpty())
+        <h6 class="mt-4 mb-3">@lang('Paynamics Payment Attempts')</h6>
+        <div class="table-responsive mb-4">
+            <table class="table table--light style--two">
+                <thead>
+                    <tr>
+                        <th>@lang('Request ID')</th>
+                        <th>@lang('Provider Reference')</th>
+                        <th>@lang('Amount')</th>
+                        <th>@lang('Status')</th>
+                        <th>@lang('Response Code')</th>
+                        <th>@lang('Review')</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    @foreach ($deposit->paynamicsAttempts as $attempt)
+                        <tr>
+                            <td class="text-break">{{ $attempt->request_id }}</td>
+                            <td>{{ $attempt->pay_reference ?: '-' }}</td>
+                            <td>{{ $attempt->currency }} {{ number_format((float) $attempt->amount, 2) }}</td>
+                            <td>{{ ucfirst($attempt->status) }}</td>
+                            <td>{{ $attempt->response_code ?: '-' }}</td>
+                            <td class="text-wrap">
+                                {{ $attempt->review_reason ?: '-' }}
+                                @if ($attempt->reconciled_at)
+                                    <small class="d-block">@lang('Last checked'): {{ showDateTime($attempt->reconciled_at) }} / @lang('Admin ID'): {{ $attempt->reconciled_by_admin_id }}</small>
+                                @endif
+                                @include('admin.deposit.partials.reconciliation', ['reconciliationRequestId' => $attempt->request_id])
+                            </td>
+                        </tr>
+                    @endforeach
+                </tbody>
+            </table>
+        </div>
+    @endif
 
     <div class="modal fade" id="printConfirmModal" tabindex="-1">
         <div class="modal-dialog modal-dialog-centered">

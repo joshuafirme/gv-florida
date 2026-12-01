@@ -57,10 +57,8 @@ class PaymentController extends Controller
             );
 
             $existingPayment = $bookedTicket->payment_record;
-            if ($existingPayment && in_array((int) $existingPayment->status, [
-                Status::PAYMENT_INITIATE,
-                Status::PAYMENT_PENDING,
-            ], true)) {
+            if ($existingPayment && ((int) $existingPayment->method_code > 0
+                || !in_array((int) $existingPayment->status, [Status::PAYMENT_INITIATE, Status::PAYMENT_PENDING], true))) {
                 return $this->resumePayment($bookedTicket);
             }
         }
@@ -101,11 +99,14 @@ class PaymentController extends Controller
             403
         );
 
-        $deposit = $bookedTicket->payment_record;
+        try {
+            $deposit = app(\App\Services\OnlineBookingPaymentService::class)->ensureDeposit($bookedTicket);
+        } catch (\RuntimeException $exception) {
+            return to_route('user.ticket.history')->withNotify([['error', $exception->getMessage()]]);
+        }
 
-        if (!$deposit) {
-            $notify[] = ['error', 'No payment transaction was found for this booking.'];
-            return to_route('user.ticket.history')->withNotify($notify);
+        if ((int) $deposit->status !== Status::PAYMENT_SUCCESS && $deposit->requiresPaynamicsReconciliation()) {
+            return to_route('user.ticket.history')->withNotify([['error', \App\Services\PaynamicsPaymentService::RECONCILIATION_MESSAGE]]);
         }
 
         if ($this->pendingPaymentExpiration->expireIfDue($deposit)) {
@@ -117,7 +118,7 @@ class PaymentController extends Controller
             'Track' => $deposit->trx,
             'booked_ticket_id' => $bookedTicket->id,
             'pnr_number' => $bookedTicket->pnr_number,
-            'paynamics_request_id' => $deposit->trx,
+            'paynamics_request_id' => $deposit->providerRequestId(),
         ]);
 
         if ((int) $deposit->status === Status::PAYMENT_SUCCESS) {
@@ -127,6 +128,9 @@ class PaymentController extends Controller
         if (!in_array((int) $deposit->status, [Status::PAYMENT_INITIATE, Status::PAYMENT_PENDING], true)) {
             $notify[] = ['error', 'This payment transaction can no longer be resumed.'];
             return to_route('user.ticket.history')->withNotify($notify);
+        }
+        if (!(int) $deposit->method_code && blank($deposit->pchannel)) {
+            return to_route('user.deposit.index', ['booked_ticket_id' => $bookedTicket->id]);
         }
 
         $isPaynamicsPayment = filled($deposit->pchannel);
@@ -175,7 +179,11 @@ class PaymentController extends Controller
                 abort(403);
             }
 
-            if ((int) $ticket->status !== Status::BOOKED_PENDING || $ticket->deposit) {
+            $placeholder = $ticket->deposit
+                && !(int) $ticket->deposit->method_code
+                && (int) $ticket->deposit->status === Status::PAYMENT_INITIATE
+                && blank($ticket->deposit->pchannel);
+            if ((int) $ticket->status !== Status::BOOKED_PENDING || ($ticket->deposit && !$placeholder)) {
                 return false;
             }
 
@@ -189,8 +197,15 @@ class PaymentController extends Controller
                 'date_of_journey' => Carbon::parse($ticket->date_of_journey)->format('m/d/Y'),
             ]);
 
-            $ticket->slipSeriesNumbers()->delete();
-            $ticket->delete();
+            if ($placeholder) {
+                $ticket->deposit->status = Status::PAYMENT_EXPIRED;
+                $ticket->deposit->save();
+                $ticket->status = Status::BOOKED_EXPIRED;
+                $ticket->save();
+            } else {
+                $ticket->slipSeriesNumbers()->delete();
+                $ticket->delete();
+            }
 
             return true;
         });
@@ -225,7 +240,27 @@ class PaymentController extends Controller
             return to_route('ticket')->withNotify($notify);
         }
         $isKioskBooking = $bookedTicket->isKioskBooking();
-        $bookedTicket->seats = session()->has('seats') ? session('seats') : $bookedTicket->seats;
+        if ($bookedTicket->user_id) {
+            abort_unless((int) $bookedTicket->user_id === (int) auth()->id(), 403);
+        }
+        $existingPayment = $bookedTicket->payment_record;
+        if ($existingPayment && (int) $existingPayment->status !== Status::PAYMENT_SUCCESS
+            && $existingPayment->requiresPaynamicsReconciliation()) {
+            return back()->withNotify([['error', \App\Services\PaynamicsPaymentService::RECONCILIATION_MESSAGE]]);
+        }
+        if ($existingPayment && ((int) $existingPayment->status === Status::PAYMENT_SUCCESS || filled($existingPayment->pchannel))) {
+            if ($isKioskBooking) {
+                session(['Track' => $existingPayment->trx]);
+                return (int) $existingPayment->status === Status::PAYMENT_SUCCESS
+                    ? to_route('user.deposit.done')
+                    : app(PaynamicsProcessController::class)->resume($existingPayment);
+            }
+            return $this->resumePayment($bookedTicket);
+        }
+        if ($existingPayment && $this->pendingPaymentExpiration->isDue($existingPayment)) {
+            $this->pendingPaymentExpiration->expireIfDue($existingPayment);
+            return to_route('user.ticket.history')->withNotify([['error', 'The payment window has expired. Please make a new booking.']]);
+        }
         $seats = is_array($bookedTicket->seats) ? $bookedTicket->seats : json_decode($bookedTicket->seats, true);
         $seats = array_values(array_filter($seats ?? []));
 
@@ -371,82 +406,83 @@ class PaymentController extends Controller
             return back()->withNotify($notify);
         }
 
-        $bookedTicket->passenger_manifest = $manifest;
-        $bookedTicket->save();
+        $resumeExisting = false;
+        try {
+            $deposit = DB::transaction(function () use ($bookedTicket, $seats, $manifest, $discountAmount, $discountedPassengers, $gate, $user, $request, $isKioskBooking, $paynamicsChannel, &$resumeExisting) {
+                // Recheck after locking: another submission or webhook may already have completed payment.
+                $deposit = Deposit::where('booked_ticket_id', $bookedTicket->id)->lockForUpdate()->first();
+                $ticket = BookedTicket::whereKey($bookedTicket->id)->lockForUpdate()->firstOrFail();
+                $deposit ??= Deposit::where('booked_ticket_id', $ticket->id)->lockForUpdate()->first();
+                if ($deposit && ((int) $deposit->status !== Status::PAYMENT_INITIATE || filled($deposit->pchannel)
+                    || $deposit->paynamicsAttempts()->exists())) {
+                    $resumeExisting = true;
+                    return $deposit;
+                }
+                if ((int) $ticket->status !== Status::BOOKED_PENDING
+                    || ($deposit && $this->pendingPaymentExpiration->isDue($deposit))) {
+                    throw new \RuntimeException('This booking is no longer available for payment. Please check My Tickets.');
+                }
+                if (($ticket->seats ?: []) !== $seats || $ticket->getConflicts()->isNotEmpty()) {
+                    throw new \RuntimeException('The selected seats are no longer available. Please review your booking before paying.');
+                }
+                $ticket->passenger_manifest = $manifest;
+                $ticket->save();
+                $discountedSubtotal = max($ticket->sub_total - $discountAmount, 0);
+                $charge = $gate->fixed_charge + ($discountedSubtotal * $gate->percent_charge / 100);
+                $deposit ??= (new Deposit())->forceFill(['trx' => generateReqID(), 'created_at' => $ticket->created_at ?: now()]);
+                $deposit->forceFill([
+                    'user_id' => $user?->id,
+                    'booked_ticket_id' => $ticket->id,
+                    'method_code' => $gate->method_code,
+                    'method_currency' => strtoupper($gate->currency),
+                    'amount' => $ticket->sub_total, 'charge' => $charge, 'rate' => $gate->rate,
+                    'btc_amount' => 0, 'btc_wallet' => '',
+                    'status' => strtolower($gate->name) === 'cash' ? Status::PAYMENT_PENDING : Status::PAYMENT_INITIATE,
+                    'expiry_limit' => $deposit->expiry_limit ?: $this->pendingPaymentExpiration->expiresAt($deposit->created_at, $isKioskBooking),
+                    'success_url' => route('user.deposit.done'), 'failed_url' => urlPath('ticket'),
+                    'final_amount' => ($discountedSubtotal + $charge) * $gate->rate,
+                ]);
+                if ($paynamicsChannel) {
+                    $deposit->pchannel = $paynamicsChannel->code;
+                    $deposit->pmethod = $paynamicsChannel->paymentMethod->code;
+                }
+                $deposit->save();
 
-        $booked_tickets = $bookedTicket->getConflicts();
+                if (count($discountedPassengers) > 0) {
+                    $user_discount = UserDiscount::where('deposit_id', $deposit->id)->firstOrNew();
+                    $user_discount->deposit_id = $deposit->id;
+                    $user_discount->percentage = collect($discountedPassengers)->avg('discount_percentage') ?: 0;
+                    $user_discount->amount = getAmount($discountAmount);
+                    $user_discount->description = collect($discountedPassengers)->pluck('discount_name')->filter()->unique()->implode(', ');
+                    $user_discount->id_number = collect($discountedPassengers)->pluck('id_number')->filter()->implode(', ');
+                    $user_discount->passenger_name = collect($discountedPassengers)->pluck('name')->filter()->implode(', ');
+                    $user_discount->passenger_manifest = $discountedPassengers;
+                    $user_discount->authorization_method = $request->authorization_method;
+                    $user_discount->authorized_by_admin_id = $request->authorized_by_admin_id;
+                    $user_discount->authorized_by_name = $request->authorized_by_name;
+                    $user_discount->authorization_reference = $deposit->trx . ' | ' . $request->authorization_reference;
+                    $user_discount->authorized_at = now();
+                    $user_discount->save();
+                } else {
+                    UserDiscount::where('deposit_id', $deposit->id)->delete();
+                }
 
-        // return $booked_tickets;
-        if ($booked_tickets->count() > 0) {
-            $notify[] = ['error', "The selected seats are already booked. Please go back and select different seats."];
-            return back()->withNotify($notify);
-        }
-
-        // if ($gate->min_amount > $bookedTicket->sub_total || $gate->max_amount < $bookedTicket->sub_total) {
-        //     $notify[] = ['error', 'Please follow payment limit'];
-        //     return back()->withNotify($notify);
-        // }
-
-        $discountedSubtotal = max($bookedTicket->sub_total - $discountAmount, 0);
-        $charge = $gate->fixed_charge + ($discountedSubtotal * $gate->percent_charge / 100);
-        $payable = $discountedSubtotal + $charge;
-        $finalAmount = $payable * $gate->rate;
-
-
-        $deposit = Deposit::where('booked_ticket_id', $bookedTicket->id)->first();
-        if (!$deposit) {
-            $deposit = new Deposit();
-
-            $deposit->trx = generateReqID();
-        }
-        $expirationStartsAt = $deposit->created_at ?: now();
-        if (!$deposit->exists) {
-            $deposit->created_at = $expirationStartsAt;
-        }
-        $deposit->user_id = $user ? $user->id : null;
-        $deposit->booked_ticket_id = $bookedTicket->id;
-        $deposit->method_code = $gate->method_code;
-        $deposit->method_currency = strtoupper($gate->currency);
-        $deposit->amount = $bookedTicket->sub_total;
-        $deposit->charge = $charge;
-        $deposit->rate = $gate->rate;
-        $deposit->btc_amount = 0;
-        $deposit->btc_wallet = "";
-        $deposit->status = Status::PAYMENT_INITIATE;
-        $deposit->expiry_limit = $this->pendingPaymentExpiration->expiresAt(
-            $expirationStartsAt,
-            $isKioskBooking
-        );
-        $deposit->success_url = route('user.deposit.done');
-        $deposit->failed_url = urlPath('ticket');
-        $deposit->final_amount = $finalAmount;
-        $deposit->save();
-
-        if (count($discountedPassengers) > 0) {
-            $user_discount = UserDiscount::where('deposit_id', $deposit->id)->firstOrNew();
-            $user_discount->deposit_id = $deposit->id;
-            $user_discount->percentage = collect($discountedPassengers)->avg('discount_percentage') ?: 0;
-            $user_discount->amount = getAmount($discountAmount);
-            $user_discount->description = collect($discountedPassengers)->pluck('discount_name')->filter()->unique()->implode(', ');
-            $user_discount->id_number = collect($discountedPassengers)->pluck('id_number')->filter()->implode(', ');
-            $user_discount->passenger_name = collect($discountedPassengers)->pluck('name')->filter()->implode(', ');
-            $user_discount->passenger_manifest = $discountedPassengers;
-            $user_discount->authorization_method = $request->authorization_method;
-            $user_discount->authorized_by_admin_id = $request->authorized_by_admin_id;
-            $user_discount->authorized_by_name = $request->authorized_by_name;
-            $user_discount->authorization_reference = $deposit->trx . ' | ' . $request->authorization_reference;
-            $user_discount->authorized_at = now();
-            $user_discount->save();
-        } else {
-            UserDiscount::where('deposit_id', $deposit->id)->delete();
+                return $deposit;
+            }, 3);
+        } catch (\RuntimeException $exception) {
+            return back()->withInput()->withNotify([['error', $exception->getMessage()]]);
         }
 
         session()->put('Track', $deposit->trx);
+        if ($resumeExisting) {
+            if ($isKioskBooking) {
+                return (int) $deposit->status === Status::PAYMENT_SUCCESS || blank($deposit->pchannel)
+                    ? to_route('user.deposit.done') : app(PaynamicsProcessController::class)->resume($deposit);
+            }
+            return $this->resumePayment($bookedTicket->fresh());
+        }
 
         if (strtolower($gate->name) === 'cash') {
-            $deposit->status = Status::PAYMENT_PENDING;
-            $deposit->save();
-
             return to_route('user.deposit.done');
         }
 
@@ -502,7 +538,7 @@ class PaymentController extends Controller
         $paynamicsResponse = session('paynamics_callback_details');
         if (
             !is_array($paynamicsResponse)
-            || ($paynamicsResponse['request_id'] ?? null) !== $deposit->trx
+            || ($paynamicsResponse['request_id'] ?? null) !== $deposit->providerRequestId()
         ) {
             $paynamicsResponse = null;
         }
@@ -619,27 +655,58 @@ class PaymentController extends Controller
     public static function userDataUpdate(
         $deposit,
         $isManual = null,
-        bool $sendNotification = true
+        bool $sendNotification = true,
+        bool $allowLateProviderPayment = false,
+        ?array $providerPayment = null
     ): bool
     {
-        if (!in_array($deposit->status, [Status::PAYMENT_INITIATE, Status::PAYMENT_PENDING])) {
+        $allowed = [Status::PAYMENT_INITIATE, Status::PAYMENT_PENDING];
+        if ($allowLateProviderPayment) {
+            $allowed = array_merge($allowed, [Status::PAYMENT_EXPIRED, Status::PAYMENT_REJECT]);
+        }
+        if (!in_array((int) $deposit->status, $allowed, true)) {
             return false;
         }
 
-        $payment = DB::transaction(function () use ($deposit) {
+        $payment = DB::transaction(function () use ($deposit, $allowed, $allowLateProviderPayment, $providerPayment) {
             $deposit = Deposit::whereKey($deposit->id)->lockForUpdate()->firstOrFail();
 
-            if (!in_array($deposit->status, [Status::PAYMENT_INITIATE, Status::PAYMENT_PENDING])) {
+            if (!in_array((int) $deposit->status, $allowed, true)) {
                 return null;
             }
 
             $bookedTicket = BookedTicket::whereKey($deposit->booked_ticket_id)->lockForUpdate()->firstOrFail();
 
+            $reviewReason = null;
+            if ($allowLateProviderPayment && ((int) $bookedTicket->status !== Status::BOOKED_PENDING
+                || app(PendingPaymentExpirationService::class)->isDue($deposit))) {
+                if (!in_array((int) $bookedTicket->status, [Status::BOOKED_PENDING, Status::BOOKED_EXPIRED], true)) {
+                    $reviewReason = 'Payment received for a booking that is no longer pending. Please verify the booking before issuing a voucher.';
+                } else {
+                    $trip = \App\Models\Trip::whereKey($bookedTicket->trip_id)->lockForUpdate()->first();
+                    $conflicts = $trip ? app(\App\Services\SeatConflictService::class)->unavailableSeats(
+                        $trip, $bookedTicket->date_of_journey, $bookedTicket->pickup_point,
+                        $bookedTicket->dropping_point, $bookedTicket->id, lockForUpdate: true
+                    ) : $bookedTicket->seats;
+                    if (array_intersect($bookedTicket->seats ?: [], $conflicts ?: [])) {
+                        $reviewReason = 'Payment received after expiry, but the original seats are no longer available. Please contact staff for reassignment or refund.';
+                    }
+                }
+            }
+
             $deposit->status = Status::PAYMENT_SUCCESS;
+            if ($allowLateProviderPayment) {
+                $deposit->booking_review_reason = $reviewReason;
+                if ($providerPayment) {
+                    $deposit->forceFill($providerPayment);
+                }
+            }
             $deposit->save();
-            $bookedTicket->status = 1;
-            $bookedTicket->save();
-            $bookedTicket->ensureSlipSeriesNumbers();
+            if (!$reviewReason) {
+                $bookedTicket->status = Status::BOOKED_APPROVED;
+                $bookedTicket->save();
+                $bookedTicket->ensureSlipSeriesNumbers();
+            }
 
             return [$deposit, $bookedTicket];
         });
@@ -657,16 +724,26 @@ class PaymentController extends Controller
         $user = User::find($deposit->user_id);
 
         if (!$isManual && !$bookedTicket->kiosk_id) {
-            $adminNotification = new AdminNotification();
-            $adminNotification->user_id = isset($user->id) ? $user->id : null;
-            $adminNotification->title = 'Payment successful via ' . $deposit->gatewayCurrency()->name;
-            $adminNotification->click_url = urlPath('admin.vehicle.ticket.booked');
-            $adminNotification->save();
+            try {
+                $adminNotification = new AdminNotification();
+                $adminNotification->user_id = isset($user->id) ? $user->id : null;
+                $adminNotification->title = $deposit->booking_review_reason
+                    ? 'Payment received - booking requires review: ' . $bookedTicket->pnr_number
+                    : 'Payment successful via ' . ($deposit->gatewayCurrency()?->name ?: 'Paynamics');
+                $adminNotification->click_url = urlPath('admin.vehicle.ticket.booked');
+                $adminNotification->save();
+            } catch (\Throwable $exception) {
+                report($exception);
+            }
         }
 
 
-        if ($sendNotification) {
-            app(PaymentSuccessNotifier::class)->send($deposit, $bookedTicket, (bool) $isManual);
+        if ($sendNotification && !$deposit->booking_review_reason) {
+            try {
+                app(PaymentSuccessNotifier::class)->send($deposit, $bookedTicket, (bool) $isManual);
+            } catch (\Throwable $exception) {
+                report($exception);
+            }
         }
 
         return true;

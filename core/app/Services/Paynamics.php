@@ -4,6 +4,7 @@ namespace App\Services;
 use App\Models\PaynamicsPaymentChannel;
 use Carbon\CarbonImmutable;
 use Carbon\CarbonInterface;
+use Illuminate\Support\Facades\Http;
 use Storage;
 
 class Paynamics
@@ -37,14 +38,17 @@ class Paynamics
             ->addMinutes(self::expirationMinutes($isKioskBooking));
     }
 
-    public function createTransaction(PaynamicsPaymentChannel $channel)
+    public function createTransaction(PaynamicsPaymentChannel $channel, ?string $requestId = null)
     {
         try {
             $channel->loadMissing('paymentMethod');
             $pmethod = $channel->paymentMethod->code;
             $pchannel = $channel->code;
             $isKioskBooking = $this->data->isKioskBooking();
-            $expiresAt = self::expiresAt($isKioskBooking);
+            $requestId ??= $this->data->deposit->providerRequestId();
+            $expiresAt = $this->data->deposit->expiry_limit
+                ? CarbonImmutable::parse($this->data->deposit->expiry_limit)
+                : self::expiresAt($isKioskBooking);
 
             $final_amount = number_format((float) $this->data->deposit->final_amount, 2, '.', '');
 
@@ -69,11 +73,11 @@ class Paynamics
                 $payment_action = "direct_otc";
             }
 
-            $callbackParameters = ['request_id' => $this->data->deposit->trx];
+            $callbackParameters = ['request_id' => $requestId];
 
             $data = [
                 "transaction" => [
-                    "request_id" => $this->data->deposit->trx,
+                    "request_id" => $requestId,
                     "notification_url" => route('api.paynamics.notification'),
                     "response_url" => route('user.paynamics.response', $callbackParameters),
                     "cancel_url" => route('user.paynamics.cancel', $callbackParameters),
@@ -141,47 +145,30 @@ class Paynamics
             $data["customer_info"]["signature"] = $signatureCustomer;
 
             $jsonPayload = json_encode($data);
-            $path = "paynamics/payloads/{$this->data->deposit->trx}.json";
+            $path = "paynamics/payloads/{$requestId}.json";
             Storage::put($path, $jsonPayload);
 
-            $api_base = config('paynamics.endpoint');
-            $verify_ssl = env('VERIFY_SSL') ? true : false;
-            $verify_host = env('VERIFY_HOST');
-
-            $ch = curl_init();
-            curl_setopt($ch, CURLOPT_URL, "{$api_base}transactions");
-            curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-            curl_setopt($ch, CURLOPT_POST, true);
-            curl_setopt($ch, CURLOPT_POSTFIELDS, $jsonPayload);
-            curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, $verify_ssl);
-            curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, $verify_host);
-            curl_setopt($ch, CURLOPT_HTTPHEADER, [
-                "Content-Type: application/json",
-                "Authorization: Basic " . base64_encode("$basicUser:$basicPass")
-            ]);
-
-            $response = curl_exec($ch);
-
-            if ($response === false) {
-                $message = curl_error($ch) ?: 'Paynamics did not return a response.';
-                curl_close($ch);
-
-                throw new \RuntimeException($message);
+            $response = Http::withBasicAuth($basicUser, $basicPass)
+                ->acceptJson()->connectTimeout(5)->timeout(20)
+                ->withOptions(['verify' => (bool) config('paynamics.verify_ssl', true)])
+                ->post($this->transactionUrl(), $data);
+            $json_res = json_decode($response->body());
+            $responsePath = "paynamics/responses/{$requestId}.json";
+            if (($json_res->response_code ?? null) !== 'GR011' || !Storage::exists($responsePath)) {
+                Storage::put($responsePath, $response->body());
             }
-
-            curl_close($ch);
-            Storage::put(
-                "paynamics/responses/{$this->data->deposit->trx}.json",
-                $response
-            );
-            $json_res = json_decode($response);
+            if ($response->failed() && ($json_res->response_code ?? null) !== 'GR011') {
+                throw new \RuntimeException('Paynamics could not start the payment. Your booking is saved; please check its payment status before retrying.');
+            }
 
             if (!$json_res || !filled($json_res->request_id ?? null)) {
                 throw new \RuntimeException('Paynamics returned an invalid transaction response.');
             }
+            if ((string) $json_res->request_id !== $requestId) {
+                throw new \RuntimeException('Paynamics returned a different payment request ID. Please check the payment status before retrying.');
+            }
 
-            // Keep the application countdown tied to this gateway request,
-            // not to the earlier booking/deposit creation time.
+            // A retry must not extend the booking's existing payment window.
             $json_res->expiry_limit = $expiresAt->format('Y-m-d H:i:s');
 
             return $json_res;
@@ -214,36 +201,12 @@ class Paynamics
             "signature" => $signatureTrx
         ];
 
-        $jsonPayload = json_encode($data);
-
-        $api_base = config('paynamics.endpoint');
-
-        $ch = curl_init();
-        curl_setopt($ch, CURLOPT_URL, "{$api_base}transactions/query");
-        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-        curl_setopt($ch, CURLOPT_POST, true);
-        curl_setopt($ch, CURLOPT_POSTFIELDS, $jsonPayload);
-        curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
-        curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, 0);
-        curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 5);
-        curl_setopt($ch, CURLOPT_TIMEOUT, 15);
-        curl_setopt($ch, CURLOPT_HTTPHEADER, [
-            "Content-Type: application/json",
-            "Authorization: Basic " . base64_encode("$basicUser:$basicPass")
-        ]);
-
-        $response = curl_exec($ch);
-        if ($response === false) {
-            $message = curl_error($ch);
-            curl_close($ch);
-
-            throw new \RuntimeException('Unable to query Paynamics: ' . $message);
-        }
-
-        $httpStatus = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        curl_close($ch);
-
-        $transaction = json_decode($response);
+        $response = Http::withBasicAuth($basicUser, $basicPass)
+            ->acceptJson()->connectTimeout(5)->timeout(15)
+            ->withOptions(['verify' => (bool) config('paynamics.verify_ssl', true)])
+            ->post($this->transactionUrl() . '/query', $data);
+        $httpStatus = $response->status();
+        $transaction = json_decode($response->body());
 
         if (!is_object($transaction)) {
             throw new \RuntimeException('Paynamics returned an invalid query response.');
@@ -256,5 +219,12 @@ class Paynamics
         }
 
         return $transaction;
+    }
+
+    private function transactionUrl(): string
+    {
+        $endpoint = rtrim((string) config('paynamics.endpoint'), '/');
+
+        return str_ends_with($endpoint, '/transactions') ? $endpoint : $endpoint . '/transactions';
     }
 }

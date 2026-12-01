@@ -920,6 +920,10 @@ class SiteController extends Controller
             $bookedTicket->kiosk_id = $request->kiosk_id;
             $bookedTicket->save();
 
+            if ($bookedTicket->user_id && !$bookedTicket->isKioskBooking()) {
+                app(\App\Services\OnlineBookingPaymentService::class)->ensureDeposit($bookedTicket);
+            }
+
             session()->put('pnr_number', $pnr_number);
             session()->put('booked_ticket_id', $bookedTicket->id);
             session()->put('seats', $seats);
