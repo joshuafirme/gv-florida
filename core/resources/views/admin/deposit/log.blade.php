@@ -259,9 +259,9 @@
                                         $gatewayName =
                                             $deposit->method_code >= 5000
                                                 ? __('Google Pay')
-                                                : (@$deposit->gateway->name == 'Paynamics'
+                                                : ($deposit->gateway?->name == 'Paynamics' && filled($deposit->pchannel)
                                                     ? getPaynamicsPChannel($deposit->pchannel, true)
-                                                    : __(@$deposit->gateway->name));
+                                                    : __($deposit->gateway?->name ?: 'Not selected'));
                                         $bookingSource = $ticket?->kiosk_id
                                             ? __('Kiosk')
                                             : ($deposit->user_id
@@ -377,6 +377,7 @@
                                             </td>
                                             <td>
                                                 <div class="pending-actions approved-actions">
+                                                    @include('admin.deposit.partials.reconciliation')
                                                     <a href="{{ route('admin.deposit.details', $deposit->id) }}"
                                                         class="pending-action-btn pending-voucher-btn"
                                                         title="@lang('View payment')">
@@ -543,6 +544,7 @@
                                                         </button>
                                                     </div>
                                                 @else
+                                                    @include('admin.deposit.partials.reconciliation')
                                                     <a href="{{ route('admin.deposit.details', $deposit->id) }}"
                                                         class="btn btn-sm btn-outline--primary ms-1">
                                                         <i class="la la-desktop"></i> @lang('Details')

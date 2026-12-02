@@ -313,7 +313,9 @@ class UserController extends Controller
             'drop',
             'user',
             'deposit.gateway',
+            'deposit.paynamicsAttempts',
             'paymentSourceDeposit.gateway',
+            'paymentSourceDeposit.paynamicsAttempts',
         ])
             ->where('user_id', $userId)
             ->orderByDesc('id');
@@ -350,6 +352,12 @@ class UserController extends Controller
     {
         $payment = $ticket->deposit;
         $fareSummary = $ticket->fareSummary();
+        $paymentExpiry = $payment?->expiry_limit
+            ? Carbon::parse($payment->expiry_limit)
+            : \App\Services\Paynamics::expiresAt($ticket->isKioskBooking(), $payment?->created_at ?: $ticket->created_at);
+        $requiresReview = filled($payment?->booking_review_reason);
+        $requiresReconciliation = $payment && (int) $payment->status !== Status::PAYMENT_SUCCESS
+            && $payment->requiresPaynamicsReconciliation();
         $journeyPassed = false;
 
         try {
@@ -374,10 +382,13 @@ class UserController extends Controller
             default => ['Rejected', 'danger'],
         };
 
-        $paymentExpired = $payment
-            && (int) $payment->status !== Status::PAYMENT_SUCCESS
-            && ((int) $payment->status === Status::PAYMENT_EXPIRED
-                || (filled($payment->expiry_limit) && isExpired($payment->expiry_limit)));
+        $paymentExpired = (int) $payment?->status !== Status::PAYMENT_SUCCESS
+            && ((int) $payment?->status === Status::PAYMENT_EXPIRED || $paymentExpiry->isPast());
+        if ($requiresReview) {
+            [$ticketStatus, $ticketTone] = ['Needs Assistance', 'warning'];
+        } elseif ($paymentExpired && (int) $ticket->status === Status::BOOKED_PENDING) {
+            [$ticketStatus, $ticketTone] = ['Expired', 'warning'];
+        }
         [$paymentStatus, $paymentTone] = $paymentExpired
             ? ['Expired', 'warning']
             : match ((int) $payment?->status) {
@@ -386,6 +397,9 @@ class UserController extends Controller
                 Status::PAYMENT_EXPIRED => ['Expired', 'warning'],
                 default => ['Pending', 'warning'],
             };
+        if ($requiresReconciliation) {
+            [$paymentStatus, $paymentTone] = ['Under Review', 'warning'];
+        }
 
         $paymentMethod = $payment?->gateway?->name ?: '-';
         if ($payment?->gateway?->name === 'Paynamics' && filled($payment->pchannel)) {
@@ -395,15 +409,15 @@ class UserController extends Controller
         $fareAmount = $fareSummary['fare'];
         $paymentFee = (float) ($payment?->charge ?? 0) * (float) ($payment?->rate ?: 1);
         $totalAmount = (float) ($payment?->final_amount ?? $fareAmount);
-        $canAccessVoucher = ((int) $ticket->status === Status::BOOKED_APPROVED
+        $canAccessVoucher = !$requiresReview && (((int) $ticket->status === Status::BOOKED_APPROVED
                 && (!$payment?->expiry_limit || !isExpired($payment->expiry_limit)))
-            || (int) $payment?->status === Status::PAYMENT_SUCCESS;
-        $canPay = in_array((int) $payment?->status, [
+            || (int) $payment?->status === Status::PAYMENT_SUCCESS);
+        $canPay = !$requiresReconciliation && !$requiresReview
+            && (int) $ticket->status === Status::BOOKED_PENDING && !$journeyPassed
+            && (!$payment || in_array((int) $payment->status, [
             Status::PAYMENT_INITIATE,
             Status::PAYMENT_PENDING,
-        ], true)
-            && filled($payment?->expiry_limit)
-            && !isExpired($payment->expiry_limit);
+        ], true)) && !$paymentExpired;
         $contactFormatter = app(\App\Services\PassengerContactService::class);
         $contactNumbers = collect($ticket->passenger_manifest ?: [])
             ->pluck('contact_number')
@@ -481,6 +495,8 @@ class UserController extends Controller
 
         $ticket = $ticket->findOrFail($id);
         $ticket->useCanonicalPaymentRecord();
+        abort_if(filled($ticket->deposit?->booking_review_reason), 409,
+            'Your payment was received, but staff must verify your seats before issuing a voucher. Please contact support with your PNR. Do not pay again.');
 
         return $ticket;
     }

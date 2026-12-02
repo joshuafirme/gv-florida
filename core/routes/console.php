@@ -17,3 +17,8 @@ Artisan::command('payments:expire-pending', function () {
 Schedule::command('payments:expire-pending')
     ->everySecond()
     ->withoutOverlapping();
+
+Schedule::command('paynamics:reconcile --apply --limit=5')
+    ->everyMinute()
+    ->withoutOverlapping()
+    ->runInBackground();

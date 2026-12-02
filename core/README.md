@@ -64,3 +64,40 @@ If you discover a security vulnerability within Laravel, please send an e-mail t
 ## License
 
 The Laravel framework is open-sourced software licensed under the [MIT license](https://opensource.org/licenses/MIT).
+
+## Online Payment Recovery Deployment
+
+Back up the database and retain `storage/app/paynamics` merchant payloads and responses before deployment. Deploy the code and these migrations together during maintenance:
+
+```sh
+php artisan migrate --path=database/migrations/2026_12_01_000001_track_paynamics_payment_attempts.php --force
+php artisan migrate --path=database/migrations/2026_12_01_000002_restore_missing_online_payment_records.php --force
+php artisan config:clear
+php artisan view:clear
+```
+
+The data migration restores missing online payment records without extending expired seat holds. It imports existing local Paynamics responses, but does not call Paynamics or assume cached successes are paid. Rolling it back deliberately retains real payment records. Keep HTTPS certificate verification enabled (`VERIFY_SSL=true`) in production.
+
+Ensure Laravel's scheduler is running. The bounded `paynamics:reconcile --apply --limit=5` background job checks recent online payments every minute, independently of seat expiration. It queries existing Request IDs only; it never creates a charge. Payments remain subject to the original 30-minute deadline. A verified late success either confirms still-available seats or flags the paid booking for staff assistance without issuing conflicting tickets.
+
+### Uncertain Payments
+
+`GR052`, missing provider responses, timeouts after submission, and "no proc response" require reconciliation. Passenger **Pay Now** is hidden and server-side retries are blocked. These records appear in Initiated Payments (or retain their existing rejected/expired status). Authorized payment staff can use **Manual Reconciliation** from Payments lists or payment details. Each attempt retains its Request ID, response, and last checking administrator/time.
+
+The button queries the selected existing Request ID with Paynamics. Only a verified, matching `GR001` confirms payment. Pending, ambiguous, unavailable, or unsuccessful query results do not prove that the acquiring bank did not collect money; uncertainty stays blocked. Staff must verify settlement with Paynamics/the acquiring bank before collecting another payment. There is no automatic "mark paid" or "retry charge" fallback.
+
+### Historical PNR Recovery
+
+Preview a specific PNR without provider calls or data changes:
+
+```sh
+php artisan paynamics:reconcile EXAMPLE-PNR
+```
+
+After reviewing the PNR, explicitly synchronize verified payments and recover older Request IDs from retained merchant payloads:
+
+```sh
+php artisan paynamics:reconcile EXAMPLE-PNR --recover-attempts --apply
+```
+
+The `--apply` operation can update payment/booking status and send confirmation notifications. It does not collect money. Older overwritten Request IDs can only be recovered automatically when the original merchant payload links them to that exact PNR. If those files are unavailable, obtain the merchant Request ID-to-PNR mapping from Paynamics for staff review; do not guess or ask the passenger to pay again. Test real callback delivery and merchant queries in the configured Paynamics environment before production rollout.

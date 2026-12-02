@@ -7,7 +7,9 @@ use App\Models\BookedTicket;
 use App\Models\Deposit;
 use App\Http\Controllers\Gateway\PaymentController;
 use App\Models\PaynamicsWebhookLog;
+use App\Models\PaynamicsPaymentAttempt;
 use App\Services\Paynamics;
+use App\Services\PaynamicsPaymentService;
 use App\Services\PaynamicsPaymentBroadcaster;
 use App\Services\PendingPaymentExpirationService;
 use App\Services\PaymentGatewayService;
@@ -15,6 +17,7 @@ use Illuminate\Http\Request;
 use App\Http\Controllers\Controller;
 use Carbon\Carbon;
 use Illuminate\Validation\ValidationException;
+use Illuminate\Support\Facades\DB;
 use Storage;
 
 
@@ -58,6 +61,20 @@ class ProcessController extends Controller
             $booked_ticket_id = session()->get('booked_ticket_id');
 
             $ticket = BookedTicket::with('deposit')->findOrFail($booked_ticket_id);
+            abort_unless($ticket->deposit, 404);
+            if ($ticket->user_id) {
+                abort_unless((int) $ticket->user_id === (int) auth()->id(), 403);
+            }
+            if ((int) $ticket->deposit->status === Status::PAYMENT_SUCCESS) {
+                return to_route('user.deposit.done');
+            }
+            if ($ticket->deposit->requiresPaynamicsReconciliation()) {
+                throw new \RuntimeException(PaynamicsPaymentService::RECONCILIATION_MESSAGE);
+            }
+            if ($this->pendingPaymentExpiration->isDue($ticket->deposit)) {
+                $this->pendingPaymentExpiration->expireIfDue($ticket->deposit);
+                throw new \RuntimeException('The payment window has expired. Please make a new booking.');
+            }
             $isKioskBooking = $ticket->isKioskBooking();
             $this->paymentGateways->validateGatewayCurrency(
                 $ticket->deposit->method_code,
@@ -81,27 +98,50 @@ class ProcessController extends Controller
             }
             // $booked_tickets
 
+            $payments = app(PaynamicsPaymentService::class);
+            $stored = $this->storedCreateResponse($ticket->deposit->providerRequestId());
+            if ($stored && PaynamicsPaymentService::hasUncertainResponse($stored)) {
+                $payments->record($ticket->deposit, $ticket->deposit->providerRequestId(), $stored);
+                throw new \RuntimeException(PaynamicsPaymentService::RECONCILIATION_MESSAGE);
+            }
             $paynamics = new Paynamics(request()->user());
             $paynamics->data = $ticket;
-            $transaction = $paynamics->createTransaction($channel);
+            if ($stored && $this->transactionCanContinue($stored)) {
+                $transaction = $stored;
+            } else {
+                $uncertain = PaynamicsPaymentAttempt::where('request_id', $ticket->deposit->providerRequestId())
+                    ->whereIn('status', ['uncertain', 'creating'])->exists();
+                if ($uncertain) {
+                    $transaction = $this->getTransaction($ticket->deposit->providerRequestId());
+                    $payments->record($ticket->deposit, $ticket->deposit->providerRequestId(), $transaction);
+                    if (data_get($transaction, 'response_code') === 'GR001') {
+                        $payments->confirm($ticket->deposit, $ticket->deposit->providerRequestId(), $transaction);
+                        return to_route('user.deposit.done');
+                    }
+                    if (data_get($transaction, 'response_code') === 'GR033') {
+                        return to_route('user.paynamics.response', ['request_id' => $ticket->deposit->providerRequestId()]);
+                    }
+                }
+                $attempt = $payments->begin($ticket->deposit, $uncertain || (bool) $stored);
+                $transaction = $paynamics->createTransaction($channel, $attempt->request_id);
+                $payments->record($ticket->deposit, $attempt->request_id, $transaction);
+            }
 
-            if ($transaction?->response_code == "GR011") { // if req ID is already process or exist.
-                $ticket->deposit->trx = generateReqID();
-                session()->put('Track', $ticket->deposit->trx);
-                $ticket->deposit->save();
-
-                $paynamics = new Paynamics(request()->user());
-                $paynamics->data = $ticket;
-
-                $channel = $this->paymentGateways->validatePaynamicsChannel(
-                    $request->pmethod,
-                    $request->pchannel,
-                    $isKioskBooking
-                );
-                $transaction = $paynamics->createTransaction($channel);
+            if ($transaction?->response_code === 'GR011') {
+                // Query a duplicate request before creating another potentially chargeable request.
+                $transaction = $this->getTransaction($ticket->deposit->providerRequestId());
+                $payments->record($ticket->deposit, $ticket->deposit->providerRequestId(), $transaction);
+                if (!$this->transactionCanContinue($transaction)) {
+                    $attempt = $payments->begin($ticket->deposit, true);
+                    $transaction = $paynamics->createTransaction($channel, $attempt->request_id);
+                }
+                $payments->record($ticket->deposit, $ticket->deposit->providerRequestId(), $transaction);
             }
 
             if (!$this->transactionCanContinue($transaction)) {
+                if ($ticket->deposit->requiresPaynamicsReconciliation()) {
+                    throw new \RuntimeException(PaynamicsPaymentService::RECONCILIATION_MESSAGE);
+                }
                 $message = trim((string) data_get($transaction, 'response_message'))
                     ?: 'Paynamics could not generate the payment QR. Please try again.';
                 $advice = trim((string) data_get($transaction, 'response_advise'));
@@ -112,49 +152,60 @@ class ProcessController extends Controller
 
             if (strtoupper(trim((string) data_get($transaction, 'response_code'))) === 'GR001') {
                 session()->put('paynamics_request_id', $transaction->request_id);
-                PaymentController::userDataUpdate($ticket->deposit);
+                $payments->confirm($ticket->deposit, $ticket->deposit->providerRequestId(), $transaction);
 
                 return to_route('user.deposit.done');
             }
 
-            $ticket->deposit->status = Status::PAYMENT_PENDING;
-            $ticket->deposit->expiry_limit = $transaction->expiry_limit
-                ?? Paynamics::expiresAt($isKioskBooking)->format('Y-m-d H:i:s');
-            $ticket->deposit->save();
+            DB::transaction(function () use ($ticket, $transaction, $isKioskBooking) {
+                $deposit = Deposit::whereKey($ticket->deposit->id)->lockForUpdate()->firstOrFail();
+                if (!in_array((int) $deposit->status, [Status::PAYMENT_INITIATE, Status::PAYMENT_PENDING], true)) {
+                    return;
+                }
+                $deposit->status = Status::PAYMENT_PENDING;
+                $deposit->pay_reference = data_get($transaction, 'pay_reference') ?: $deposit->pay_reference;
+                $deposit->expiry_limit ??= $transaction->expiry_limit
+                    ?? Paynamics::expiresAt($isKioskBooking, $deposit->created_at)->format('Y-m-d H:i:s');
+                $deposit->save();
+            });
+            $ticket->deposit->refresh();
+            if ((int) $ticket->deposit->status === Status::PAYMENT_SUCCESS) {
+                return to_route('user.deposit.done');
+            }
 
-            $ticket->status = Status::BOOKED_PENDING;
-            $ticket->save();
-
-            session()->put('paynamics_request_id', $transaction->request_id);
+            if ((int) $ticket->deposit->status !== Status::PAYMENT_PENDING) {
+                throw new \RuntimeException('This payment window is no longer active. Please check My Tickets.');
+            }
+            $this->restoreBookingSession($ticket, $ticket->deposit);
             session()->put('paynamics_response_id', $transaction->response_id ?? null);
 
-            $ticket->seats = session()->has('seats') ? session('seats') : $ticket->seats;
-            $ticket->save();
             session()->forget('seats');
 
-            if ($transaction && isset($transaction->payment_action_info)) {
+            if ($transaction && $this->isValidPaymentActionUrl((string) ($transaction->payment_action_info ?? ''))) {
                 return redirect()->to($transaction->payment_action_info);
             } else if ($transaction && isset($transaction->direct_otc_info)) {
                 $ticket->deposit->pay_reference = $transaction->pay_reference ?? $ticket->deposit->pay_reference;
                 $ticket->deposit->save();
 
                 Storage::put(
-                    "paynamics/direct-otc/{$ticket->deposit->trx}.json",
+                    "paynamics/direct-otc/{$ticket->deposit->providerRequestId()}.json",
                     json_encode($transaction)
                 );
 
                 return to_route('user.paynamics.response', [
-                    'request_id' => $ticket->deposit->trx,
+                    'request_id' => $ticket->deposit->providerRequestId(),
                 ]);
             }
             return to_route('user.paynamics.response', [
-                'request_id' => $ticket->deposit->trx,
+                'request_id' => $ticket->deposit->providerRequestId(),
             ]);
         } catch (ValidationException $exception) {
             throw $exception;
         } catch (\Throwable $exception) {
             report($exception);
-            $notify[] = ['error', 'Unable to start the Paynamics transaction. Please try again.'];
+            $notify[] = ['error', $exception instanceof \RuntimeException
+                ? $exception->getMessage()
+                : 'Unable to start the payment. Your booking is saved. Use Pay Now in My Tickets to retry.'];
             return back()->withNotify($notify);
         }
     }
@@ -167,11 +218,14 @@ class ProcessController extends Controller
         abort_unless($ticket, 404);
 
         $this->restoreBookingSession($ticket, $deposit);
-        $transaction = $this->storedCreateResponse($deposit->trx);
+        if ((int) $deposit->status !== Status::PAYMENT_SUCCESS && $deposit->requiresPaynamicsReconciliation()) {
+            return to_route('user.ticket.history')->withNotify([['error', PaynamicsPaymentService::RECONCILIATION_MESSAGE]]);
+        }
+        $transaction = $this->storedCreateResponse($deposit->providerRequestId());
         $paymentAction = trim((string) data_get($transaction, 'payment_action_info'));
         $storedTransactionFailed = $transaction && !$this->transactionCanContinue($transaction);
 
-        if ($this->isValidPaymentActionUrl($paymentAction)) {
+        if (!$storedTransactionFailed && $this->isValidPaymentActionUrl($paymentAction)) {
             return redirect()->away($paymentAction);
         }
 
@@ -180,9 +234,6 @@ class ProcessController extends Controller
             && filled($deposit->pmethod)
             && filled($deposit->pchannel)
         ) {
-            $deposit->trx = generateReqID();
-            $deposit->status = Status::PAYMENT_INITIATE;
-            $deposit->save();
             $this->restoreBookingSession($ticket, $deposit);
 
             $retryRequest = Request::create(route('user.paynamics.redirect'), 'POST', [
@@ -195,7 +246,7 @@ class ProcessController extends Controller
         }
 
         return to_route('user.paynamics.response', [
-            'request_id' => $deposit->trx,
+            'request_id' => $deposit->providerRequestId(),
         ]);
     }
 
@@ -212,7 +263,12 @@ class ProcessController extends Controller
         $verifiedTransaction = null;
 
         try {
-            $verifiedTransaction = $this->getTransaction($deposit->trx);
+            $verifiedTransaction = $this->getTransaction($request->attributes->get('paynamics_request_id', $deposit->providerRequestId()));
+            if ($verifiedTransaction) {
+                app(PaynamicsPaymentService::class)->record(
+                    $deposit, $request->attributes->get('paynamics_request_id', $deposit->providerRequestId()), $verifiedTransaction
+                );
+            }
             $this->syncProviderDetails($deposit, $verifiedTransaction);
         } catch (\Throwable $exception) {
             report($exception);
@@ -220,7 +276,7 @@ class ProcessController extends Controller
 
         $transaction = $verifiedTransaction;
 
-        if (!$transaction && $request->filled('response_code')) {
+        if (!$transaction && $request->hasAny(['response_code', 'response_message', 'response_advise'])) {
             $transaction = (object) $request->only([
                 'request_id',
                 'response_code',
@@ -230,23 +286,33 @@ class ProcessController extends Controller
                 'pchannel',
                 'timestamp',
             ]);
+            if (PaynamicsPaymentService::hasUncertainResponse($transaction)) {
+                app(PaynamicsPaymentService::class)->record($deposit, $request->attributes->get('paynamics_request_id', $deposit->providerRequestId()), $transaction);
+            }
         }
 
         $isSuccessfulResponse = ($verifiedTransaction?->response_code ?? null) === 'GR001';
 
         if (
-            in_array((int) $deposit->status, [Status::PAYMENT_INITIATE, Status::PAYMENT_PENDING], true)
-            && $isSuccessfulResponse
+            $isSuccessfulResponse
             && !isset($verifiedTransaction->direct_otc_info)
         ) {
-            PaymentController::userDataUpdate($deposit);
+            try {
+                app(PaynamicsPaymentService::class)->confirm(
+                    $deposit, $request->attributes->get('paynamics_request_id', $deposit->providerRequestId()), $verifiedTransaction
+                );
+            } catch (\RuntimeException $exception) {
+                report($exception);
+                return to_route('user.ticket.history')->withNotify([['error', $exception->getMessage()]]);
+            }
         }
 
         $deposit->refresh();
         $ticket->refresh();
-        $callbackState = (int) $deposit->status === Status::PAYMENT_SUCCESS
+        $callbackState = (int) $deposit->status !== Status::PAYMENT_SUCCESS && $deposit->requiresPaynamicsReconciliation()
+            ? 'review' : ((int) $deposit->status === Status::PAYMENT_SUCCESS
             ? 'success'
-            : ((int) $deposit->status === Status::PAYMENT_PENDING ? 'pending' : 'failed');
+            : ((int) $deposit->status === Status::PAYMENT_PENDING ? 'pending' : 'failed'));
         $callbackDetails = $this->callbackDetails($deposit, $transaction, $callbackState);
         session()->put('paynamics_callback_details', $callbackDetails);
 
@@ -296,7 +362,11 @@ class ProcessController extends Controller
             'pchannel',
             'timestamp',
         ]);
-        $callbackState = 'cancelled';
+        if ($request->hasAny(['response_code', 'response_message', 'response_advise'])
+            && PaynamicsPaymentService::hasUncertainResponse($transaction)) {
+            app(PaynamicsPaymentService::class)->record($deposit, $request->attributes->get('paynamics_request_id', $deposit->providerRequestId()), $transaction);
+        }
+        $callbackState = $deposit->requiresPaynamicsReconciliation() ? 'review' : 'cancelled';
         $callbackDetails = $this->callbackDetails($deposit, $transaction, $callbackState);
         session()->put('paynamics_callback_details', $callbackDetails);
         $layout = $this->bookingLayout($ticket);
@@ -323,6 +393,7 @@ class ProcessController extends Controller
         $transaction = $paynamics->queryTransaction($requestId);
 
         if ($transaction) {
+            $transaction->request_id ??= $requestId;
             Storage::put("paynamics/{$requestId}.json", json_encode($transaction));
             return $transaction;
         }
@@ -352,13 +423,16 @@ class ProcessController extends Controller
 
         $transaction = null;
 
-        if (in_array((int) $deposit->status, [Status::PAYMENT_INITIATE, Status::PAYMENT_PENDING], true)) {
+        if ((int) $deposit->status !== Status::PAYMENT_SUCCESS) {
             try {
-                $transaction = $this->getTransaction($deposit->trx);
+                $transaction = $this->getTransaction($deposit->providerRequestId());
+                if ($transaction) {
+                    app(PaynamicsPaymentService::class)->record($deposit, $deposit->providerRequestId(), $transaction);
+                }
                 $this->syncProviderDetails($deposit, $transaction);
 
                 if (data_get($transaction, 'response_code') === 'GR001') {
-                    PaymentController::userDataUpdate($deposit);
+                    app(PaynamicsPaymentService::class)->confirm($deposit, $deposit->providerRequestId(), $transaction);
                 } else {
                     $deposit->refresh();
                     $this->pendingPaymentExpiration->expireIfDue($deposit);
@@ -398,12 +472,13 @@ class ProcessController extends Controller
             $request->input('org_trxid'),
             $request->input('org_trxid2'),
             $request->input('original_transaction_id'),
-            session('paynamics_request_id'),
-            session('Track'),
         ])->map(fn ($value) => trim((string) $value))
             ->filter()
             ->unique()
             ->values();
+        if ($transactionIds->isEmpty()) {
+            $transactionIds = collect([session('paynamics_request_id'), session('Track')])->filter()->unique()->values();
+        }
 
         $payReferences = collect([
             $request->input('pay_reference'),
@@ -423,23 +498,15 @@ class ProcessController extends Controller
         ]);
 
         if ($transactionIds->isNotEmpty() || $payReferences->isNotEmpty()) {
-            $deposit = (clone $query)
-                ->where(function ($lookup) use ($transactionIds, $payReferences) {
-                    if ($transactionIds->isNotEmpty()) {
-                        $lookup->whereIn('trx', $transactionIds->all());
-                    }
-
-                    if ($payReferences->isNotEmpty()) {
-                        $method = $transactionIds->isNotEmpty() ? 'orWhereIn' : 'whereIn';
-                        $lookup->{$method}('pay_reference', $payReferences->all());
-                    }
-                })
-                ->latest('id')
-                ->first();
+            $deposit = app(PaynamicsPaymentService::class)->resolve($transactionIds->all(), $payReferences->first());
 
             if ($deposit?->bookedTicket) {
-                return $deposit;
+                $matched = $transactionIds->first(fn ($id) => $id === $deposit->trx || $id === $deposit->providerRequestId()
+                    || $deposit->paynamicsAttempts()->where('request_id', $id)->exists());
+                $request->attributes->set('paynamics_request_id', $matched ?: $deposit->providerRequestId());
+                return $query->find($deposit->id);
             }
+            return null;
         }
 
         $bookedTicketId = (int) session('booked_ticket_id');
@@ -461,7 +528,7 @@ class ProcessController extends Controller
 
     private function syncProviderDetails(Deposit $deposit, mixed $transaction): void
     {
-        if (!$transaction) {
+        if (!$transaction || (int) $deposit->status === Status::PAYMENT_SUCCESS) {
             return;
         }
 
@@ -481,7 +548,10 @@ class ProcessController extends Controller
         }
 
         if ($expiryLimit) {
-            $deposit->expiry_limit = Carbon::parse($expiryLimit)->format('Y-m-d H:i:s');
+            $providerExpiry = Carbon::parse($expiryLimit);
+            if (!$deposit->expiry_limit || $providerExpiry->lt(Carbon::parse($deposit->expiry_limit))) {
+                $deposit->expiry_limit = $providerExpiry->format('Y-m-d H:i:s');
+            }
         } elseif (!$deposit->expiry_limit) {
             $isKioskBooking = $deposit->getAttribute('booked_ticket_id')
                 && $deposit->bookedTicket?->isKioskBooking();
@@ -504,6 +574,12 @@ class ProcessController extends Controller
             Status::PAYMENT_EXPIRED => 'expired',
             default => $this->providerTransactionState($transaction),
         };
+        if ($state === 'success' && (int) $deposit->status !== Status::PAYMENT_SUCCESS) {
+            $state = 'pending';
+        }
+        if ((int) $deposit->status !== Status::PAYMENT_SUCCESS && $deposit->requiresPaynamicsReconciliation()) {
+            $state = 'review';
+        }
         $details = $this->callbackDetails($deposit, $transaction, $state);
 
         return [
@@ -534,7 +610,7 @@ class ProcessController extends Controller
         session()->put([
             'Track' => $deposit->trx,
             'booked_ticket_id' => $ticket->id,
-            'paynamics_request_id' => $deposit->trx,
+            'paynamics_request_id' => $deposit->providerRequestId(),
         ]);
 
         if ($ticket->isKioskBooking()) {
@@ -548,6 +624,11 @@ class ProcessController extends Controller
     {
         if (!$requestId) {
             return null;
+        }
+
+        $attempt = PaynamicsPaymentAttempt::where('request_id', $requestId)->where('status', 'failed')->first();
+        if ($attempt?->response) {
+            return (object) array_merge($attempt->response, ['request_id' => $requestId]);
         }
 
         $path = "paynamics/responses/{$requestId}.json";
@@ -565,9 +646,8 @@ class ProcessController extends Controller
             return false;
         }
 
-        return in_array(strtoupper(trim((string) data_get($transaction, 'response_code'))), ['GR001', 'GR033'], true)
-            || filled(data_get($transaction, 'payment_action_info'))
-            || filled(data_get($transaction, 'direct_otc_info'));
+        return !PaynamicsPaymentService::hasUncertainResponse($transaction)
+            && in_array(strtoupper(trim((string) data_get($transaction, 'response_code'))), ['GR001', 'GR033'], true);
     }
 
     private function isValidPaymentActionUrl(string $url): bool
@@ -595,6 +675,7 @@ class ProcessController extends Controller
         }
 
         $defaultMessage = match ($state) {
+            'review' => PaynamicsPaymentService::RECONCILIATION_MESSAGE,
             'success' => 'Payment successfully confirmed.',
             'pending' => 'Your payment is pending confirmation.',
             'cancelled' => 'The Paynamics payment was cancelled. No payment was confirmed.',
@@ -604,9 +685,9 @@ class ProcessController extends Controller
 
         return [
             'state' => $state,
-            'request_id' => $deposit->trx,
+            'request_id' => $deposit->providerRequestId(),
             'response_code' => data_get($transaction, 'response_code'),
-            'message' => $state === 'cancelled' ? $defaultMessage : ($providerMessage ?: $defaultMessage),
+            'message' => in_array($state, ['cancelled', 'review'], true) ? $defaultMessage : ($providerMessage ?: $defaultMessage),
             'advice' => data_get($transaction, 'response_advise'),
             'pay_reference' => data_get($transaction, 'pay_reference') ?: $deposit->pay_reference,
             'payment_channel' => $channelName,
@@ -676,6 +757,14 @@ class ProcessController extends Controller
 
     public function notification(Request $request)
     {
+        $request->validate([
+            'request_id' => 'nullable|string|max:100',
+            'org_trxid' => 'nullable|string|max:100',
+            'org_trxid2' => 'nullable|string|max:100',
+            'original_transaction_id' => 'nullable|string|max:100',
+            'pay_reference' => 'nullable|string|max:255',
+            'response_code' => 'nullable|string|max:30',
+        ]);
         $payload = $request->all();
         $requestId = data_get($payload, 'request_id');
         $originalTransactionId = data_get($payload, 'org_trxid')
@@ -699,34 +788,43 @@ class ProcessController extends Controller
         ]);
 
         try {
-            $deposit = null;
-            if ($requestId || $originalTransactionId || $payReference) {
-                $deposit = Deposit::query()
-                    ->where(function ($query) use ($requestId, $originalTransactionId, $payReference) {
-                        $query->when($requestId, fn ($query) => $query->where('trx', $requestId))
-                            ->when($originalTransactionId, fn ($query) => $query->orWhere('trx', $originalTransactionId))
-                            ->when($payReference, fn ($query) => $query->orWhere('pay_reference', $payReference));
-                    })
-                    ->latest('id')
-                    ->first();
-            }
+            $payments = app(PaynamicsPaymentService::class);
+            $deposit = $payments->resolve(array_filter([$requestId, $originalTransactionId]), $payReference);
 
             $log->deposit_id = $deposit?->id;
 
-            if (data_get($payload, 'response_code') === 'GR001') {
-                if (! $deposit) {
+            $verified = null;
+            $incomingCode = strtoupper(trim((string) data_get($payload, 'response_code')));
+            if ($incomingCode === 'GR001' || ($deposit && ($incomingCode !== 'GR033' || PaynamicsPaymentService::hasUncertainResponse($payload)))) {
+                if (!$deposit) {
                     throw new \RuntimeException('No payment transaction matches this Paynamics webhook.');
                 }
 
-                PaymentController::userDataUpdate($deposit);
+                $candidateIds = array_filter([$originalTransactionId, $requestId]);
+                $verifiedRequestId = collect($candidateIds)->first(fn ($id) => $id === $deposit->trx
+                    || $id === $deposit->providerRequestId()
+                    || $deposit->paynamicsAttempts()->where('request_id', $id)->exists());
+                $verifiedRequestId ??= $deposit->providerRequestId();
+                if (PaynamicsPaymentService::hasUncertainResponse($payload)) {
+                    // An ambiguous notification may freeze retries, but never credits money.
+                    $payments->record($deposit, $verifiedRequestId, (object) $payload);
+                }
+                // A browser or unsigned notification cannot mark a booking paid on its own.
+                $verified = $this->getTransaction($verifiedRequestId);
+                if ($incomingCode === 'GR001' && strtoupper((string) data_get($verified, 'response_code')) !== 'GR001') {
+                    throw new \RuntimeException('Paynamics has not yet verified this payment as successful.');
+                }
+                $payments->record($deposit, $verifiedRequestId, $verified);
+                if (data_get($verified, 'response_code') === 'GR001') {
+                    $payments->confirm($deposit, $verifiedRequestId, $verified);
+                }
             }
 
             if ($deposit) {
-                $this->syncProviderDetails($deposit, (object) $payload);
                 $deposit->refresh();
                 app(PaynamicsPaymentBroadcaster::class)->paymentUpdated(
                     $deposit->trx,
-                    $this->paymentStatusPayload($deposit, (object) $payload)
+                    $this->paymentStatusPayload($deposit, $verified ?: (object) $payload)
                 );
             }
 
@@ -742,7 +840,7 @@ class ProcessController extends Controller
                 'processed_at' => now(),
             ])->save();
 
-            $uid = $requestId ?: $originalTransactionId ?: $payReference ?: now()->format('Y-m-d_H-i-s');
+            $uid = preg_replace('/[^A-Za-z0-9_-]/', '_', $requestId ?: $originalTransactionId ?: $payReference ?: now()->format('Y-m-d_H-i-s'));
             try {
                 Storage::put(
                     'paynamics/webhooks/'.$uid.'-'.$log->id.'.json',
@@ -762,7 +860,7 @@ class ProcessController extends Controller
                     ? $exception->getMessage()
                     : 'Unable to process Paynamics webhook.',
             ];
-            $httpStatus = $exception instanceof \RuntimeException ? 422 : 500;
+            $httpStatus = $exception instanceof \RuntimeException ? 422 : 503;
 
             $log->fill([
                 'status' => 'failed',

@@ -14,6 +14,8 @@ use App\Services\PendingPaymentDiscountService;
 use App\Services\PendingPaymentExpirationService;
 use App\Services\PendingPaymentProcessingService;
 use App\Services\PaymentSuccessNotifier;
+use App\Services\Paynamics;
+use App\Services\PaynamicsPaymentService;
 use App\Services\TicketPassengerResolver;
 use Carbon\Carbon;
 use DB;
@@ -355,6 +357,49 @@ class DepositController extends Controller
         return view('admin.deposit.log', compact('pageTitle', 'deposits', 'status'));
     }
 
+    public function reconcilePayment(Request $request, Deposit $deposit)
+    {
+        $admin = $request->user('admin');
+        abort_unless($admin && collect(['admin.deposit.list', 'admin.deposit.initiated', 'admin.deposit.rejected', 'admin.deposit.expired'])
+            ->contains(fn ($permission) => $admin->isPermitted($permission)), 403);
+        abort_unless(filled($deposit->pchannel) || strtolower((string) $deposit->gateway?->alias) === 'paynamics', 422, 'This is not a Paynamics payment.');
+        $request->validate(['request_id' => ['nullable', 'string', 'max:100']]);
+        $requestId = $request->input('request_id') ?: $deposit->providerRequestId();
+        abort_unless(in_array($requestId, [$deposit->trx, $deposit->providerRequestId()], true)
+            || $deposit->paynamicsAttempts()->where('request_id', $requestId)->exists(), 422, 'This request ID is not linked to this booking.');
+        if ((int) $deposit->status === Status::PAYMENT_SUCCESS) {
+            return back()->withNotify([['info', 'This payment has already been confirmed. No new payment was created.']]);
+        }
+
+        $payments = app(PaynamicsPaymentService::class);
+        $attempt = $payments->remember($deposit, $requestId);
+        $attempt->forceFill(['reconciled_by_admin_id' => $admin->id, 'reconciled_at' => now()])->save();
+        try {
+            $transaction = (new Paynamics(null))->queryTransaction($requestId);
+            $payments->record($deposit, $requestId, $transaction);
+            $payments->confirm($deposit, $requestId, $transaction);
+            $deposit->refresh();
+            Log::info('Manual Paynamics reconciliation', [
+                'deposit_id' => $deposit->id, 'request_id' => $requestId, 'admin_id' => $admin->id,
+                'response_code' => data_get($transaction, 'response_code'), 'payment_status' => $deposit->status,
+            ]);
+            if ((int) $deposit->status === Status::PAYMENT_SUCCESS) {
+                $notify = [['success', $deposit->booking_review_reason
+                    ? 'Payment verified. '.$deposit->booking_review_reason
+                    : 'Paynamics confirmed payment. The original PNR and booking have been updated.']];
+            } else {
+                $code = data_get($transaction, 'response_code') ?: 'No response code';
+                $message = trim((string) data_get($transaction, 'response_message')) ?: 'Payment has not been confirmed.';
+                $notify = [['warning', "Paynamics: {$code} - {$message} Verify settlement with Paynamics or the acquiring bank before collecting another payment."]];
+            }
+        } catch (\Throwable $exception) {
+            report($exception);
+            $notify = [['error', 'Reconciliation could not confirm this payment. No new payment was created. Please verify the Request ID with Paynamics or the acquiring bank.']];
+        }
+
+        return back()->withNotify($notify);
+    }
+
     public function expired($userId = null)
     {
         $pageTitle = 'Expired Deposits';
@@ -398,6 +443,7 @@ class DepositController extends Controller
         $relations = [
             'user',
             'gateway',
+            'paynamicsAttempts',
             'userDiscount',
             'processedBy',
             'bookedTicket.kiosk',
@@ -788,6 +834,8 @@ class DepositController extends Controller
             'bookedTicket.slipSeriesNumbers',
         ])->firstOrFail();
 
+        $deposit->load('paynamicsAttempts');
+
         $ticket = $deposit->bookedTicket;
         $ticket->setRelation('deposit', $deposit);
         $ticket->setRelation('user', $deposit->user);
@@ -814,7 +862,7 @@ class DepositController extends Controller
             ->unique()
             ->values();
 
-        if ($deposit->status == Status::PAYMENT_PENDING) {
+        if ($deposit->status == Status::PAYMENT_PENDING && blank($deposit->pchannel)) {
             $notify[] = ['info', 'Pending payments must be processed through the new POS modal on the Pending Payments page.'];
             return to_route('admin.deposit.pending')->withNotify($notify);
         }

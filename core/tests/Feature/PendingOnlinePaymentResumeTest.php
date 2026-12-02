@@ -34,6 +34,7 @@ class PendingOnlinePaymentResumeTest extends TestCase
             $table->unsignedBigInteger('user_id')->nullable();
             $table->unsignedBigInteger('booked_ticket_id');
             $table->string('trx');
+            $table->unsignedInteger('method_code')->default(126);
             $table->string('pchannel')->nullable();
             $table->string('pmethod')->nullable();
             $table->unsignedTinyInteger('status')->default(Status::PAYMENT_INITIATE);
@@ -46,6 +47,7 @@ class PendingOnlinePaymentResumeTest extends TestCase
         });
 
         Storage::fake('local');
+        (require database_path('migrations/2026_12_01_000001_track_paynamics_payment_attempts.php'))->up();
     }
 
     public function test_owner_resumes_the_existing_paynamics_qr_transaction(): void

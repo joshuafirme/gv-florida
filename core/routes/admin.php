@@ -364,6 +364,7 @@ Route::middleware('admin')->group(function () {
         Route::get('expired/{user_id?}', 'expired')->name('expired');
         Route::get('details/{id}', 'details')->name('details');
         Route::post('status-override', 'overrideStatus')->name('status.override');
+        Route::post('{deposit}/reconcile', 'reconcilePayment')->name('reconcile');
         Route::post('reject', 'reject')->name('reject');
         Route::post('approve/{id}', 'approve')->name('approve');
     });

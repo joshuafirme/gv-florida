@@ -7,5 +7,6 @@ return [
     'merchant_key' => env('PAYNAMICS_MKEY'),
     'merchant_id' => env('PAYNAMICS_MID'),
     'endpoint' => env('PAYNAMICS_ENDPOINT', 'https://payin.payserv.net/paygate/transactions/'),
+    'verify_ssl' => env('VERIFY_SSL', true),
     'sandbox_poll_interval_ms' => max((int) env('PAYNAMICS_SANDBOX_POLL_INTERVAL_MS', 3000), 1000),
 ];

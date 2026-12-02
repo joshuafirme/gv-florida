@@ -60,6 +60,28 @@ class Deposit extends Model
         return $this->hasOne(BookedTicket::class, 'id', 'booked_ticket_id');
     }
 
+    public function paynamicsAttempts()
+    {
+        return $this->hasMany(PaynamicsPaymentAttempt::class);
+    }
+
+    public function providerRequestId(): string
+    {
+        return $this->paynamics_request_id ?: (string) $this->trx;
+    }
+
+    public function requiresPaynamicsReconciliation(): bool
+    {
+        if ((int) $this->status === Status::PAYMENT_SUCCESS) {
+            return false;
+        }
+        if ($this->relationLoaded('paynamicsAttempts')) {
+            return $this->paynamicsAttempts->contains(fn ($attempt) => in_array($attempt->status, ['uncertain', 'review', 'creating', 'paid'], true));
+        }
+
+        return $this->paynamicsAttempts()->requiringReconciliation()->exists();
+    }
+
     public function userDiscount()
     {
         return $this->hasOne(UserDiscount::class, 'deposit_id');
@@ -171,6 +193,9 @@ class Deposit extends Model
 
         return $query->where(function ($paymentQuery) use ($like, $includeReference) {
             $paymentQuery->where('trx', 'like', $like)
+                ->orWhereHas('paynamicsAttempts', function ($attempts) use ($like) {
+                    $attempts->where('request_id', 'like', $like)->orWhere('pay_reference', 'like', $like);
+                })
                 ->orWhereHas('bookedTicket', function ($ticketQuery) use ($like) {
                 $ticketQuery->where('pnr_number', 'like', $like)
                     ->orWhere('passenger_manifest', 'like', $like);
