@@ -372,7 +372,7 @@
         @if ($transactions->isNotEmpty())
             <tfoot>
                 <tr>
-                    <td colspan="10">Total - {{ $transactions->count() }} transactions</td>
+                    <td colspan="10">Total - {{ $summary['transaction_count'] }} transactions</td>
                     <td class="right {{ $summary['net_collection'] < 0 ? 'negative' : '' }}">{{ $summary['net_collection'] < 0 ? '-' : '' }}{{ showAmount(abs($summary['net_collection'])) }}</td>
                     <td colspan="3"></td>
                 </tr>

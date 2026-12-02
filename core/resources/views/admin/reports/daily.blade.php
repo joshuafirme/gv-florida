@@ -83,6 +83,14 @@
                 </select>
             </div>
 
+            <div class="daily-report-filterbar__field daily-report-filterbar__page-size">
+                <label for="dailyReportPageSize">Rows</label>
+                <select id="dailyReportPageSize" name="per_page">
+                    @foreach ([25, 50, 100] as $pageSize)
+                        <option value="{{ $pageSize }}" @selected($transactions->perPage() === $pageSize)>{{ $pageSize }}</option>
+                    @endforeach
+                </select>
+            </div>
             <div class="daily-report-filterbar__actions">
                 <button type="submit" class="btn btn--primary">
                     <i class="las la-filter"></i> Apply
@@ -96,6 +104,9 @@
         <a class="btn btn--primary daily-report-filterbar__print" target="_blank"
             href="{{ route('admin.report.daily.pdf', $pdfParameters) }}">
             <i class="las la-print"></i> Print Daily Report
+        </a>
+        <a class="btn btn-outline--primary daily-report-filterbar__export" href="{{ route('admin.report.daily.csv', $pdfParameters) }}">
+            <i class="las la-download"></i> Download CSV
         </a>
     </div>
 
@@ -356,7 +367,7 @@
                     @if ($transactions->isNotEmpty())
                         <tfoot>
                             <tr>
-                                <td colspan="10"><strong>Total - {{ $transactions->count() }} transactions</strong></td>
+                                <td colspan="10"><strong>Period Total - {{ $summary['transaction_count'] }} transactions</strong></td>
                                 <td class="text-end daily-total {{ $summary['net_collection'] < 0 ? 'daily-negative' : '' }}">
                                     {{ $summary['net_collection'] < 0 ? '-' : '' }}{{ showAmount(abs($summary['net_collection'])) }}
                                 </td>
@@ -365,6 +376,10 @@
                         </tfoot>
                     @endif
                 </table>
+            </div>
+            <div class="daily-report-pagination">
+                <span>{{ $transactions->firstItem() ?? 0 }}-{{ $transactions->lastItem() ?? 0 }} of {{ $transactions->total() }} transactions</span>
+                {{ paginateLinks($transactions) }}
             </div>
         </section>
 
@@ -376,8 +391,12 @@
 
 @push('style')
     <style>
+        .daily-report-pagination { align-items: center; display: flex; flex-wrap: wrap; gap: 12px; justify-content: space-between; margin-top: 14px; }
+        .daily-report-pagination > span { color: #606975; font-size: 12px; }
+        @media print { .daily-report-pagination { display: none; } }
         .daily-report-filterbar {
             display: flex;
+            flex-wrap: wrap;
             align-items: center;
             justify-content: space-between;
             gap: 14px;
@@ -424,8 +443,11 @@
             gap: 8px;
         }
 
+        .daily-report-filterbar__page-size { flex: 0 1 80px; min-width: 80px; }
+
         .daily-report-filterbar__actions .btn,
-        .daily-report-filterbar__print {
+        .daily-report-filterbar__print,
+        .daily-report-filterbar__export {
             align-items: center;
             display: inline-flex;
             gap: 5px;
@@ -620,7 +642,8 @@
             .daily-report-filterbar__form,
             .daily-report-filterbar__actions,
             .daily-report-filterbar__actions .btn,
-            .daily-report-filterbar__print {
+            .daily-report-filterbar__print,
+            .daily-report-filterbar__export {
                 width: 100%;
             }
 
