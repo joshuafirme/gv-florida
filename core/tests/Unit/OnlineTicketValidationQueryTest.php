@@ -146,6 +146,72 @@ class OnlineTicketValidationQueryTest extends TestCase
         );
     }
 
+    public function test_date_time_sorting_orders_dates_then_departures_with_stable_seat_order(): void
+    {
+        $this->seedSortingRecords();
+        $controller = $this->controller();
+        $method = new ReflectionMethod($controller, 'eligibleTicketsQuery');
+
+        $this->assertSame([102, 95, 101, 90], $method->invoke($controller, null, null, 'asc')->pluck('slip_series_numbers.id')->all());
+        $this->assertSame([90, 101, 95, 102], $method->invoke($controller, null, null, 'desc')->pluck('slip_series_numbers.id')->all());
+        $this->assertSame([102, 95, 101], $method->invoke($controller, '2026-10-14', null, 'asc')->pluck('slip_series_numbers.id')->all());
+        $this->assertSame([90, 101, 95], $method->invoke($controller, null, '07:30', 'desc')->pluck('slip_series_numbers.id')->all());
+    }
+
+    public function test_date_time_sorting_and_filters_work_before_server_side_pagination(): void
+    {
+        $this->seedSortingRecords();
+        $controller = $this->controller();
+        $method = new ReflectionMethod($controller, 'eligibleTicketsQuery');
+        $firstPage = $method->invoke($controller, '2026-10-14', null, 'asc')->paginate(2, ['*'], 'page', 1);
+        $secondPage = $method->invoke($controller, '2026-10-14', null, 'asc')->paginate(2, ['*'], 'page', 2);
+
+        $this->assertSame(3, $firstPage->total());
+        $this->assertSame(3, $secondPage->total());
+        $this->assertSame([102, 95], $firstPage->getCollection()->pluck('id')->all());
+        $this->assertSame([101], $secondPage->getCollection()->pluck('id')->all());
+    }
+
+    public function test_invalid_sort_direction_is_rejected(): void
+    {
+        $this->expectException(\Illuminate\Validation\ValidationException::class);
+        $this->controller()->index(\Illuminate\Http\Request::create('/validation', 'GET', ['sort' => 'invalid']));
+    }
+
+    public function test_search_pagination_retains_the_sort_and_status_filters(): void
+    {
+        $this->seedSortingRecords();
+        $this->app->instance('request', \Illuminate\Http\Request::create('/validation', 'GET', [
+            'search' => 'PNR-1', 'sort' => 'desc', 'status' => 'to_validate', 'travel_date' => '2026-10-14',
+        ]));
+        $controller = $this->controller();
+        $query = (new ReflectionMethod($controller, 'eligibleTicketsQuery'))->invoke($controller, '2026-10-14', null, 'desc');
+        $query->whereNull('validation_record.validated_at');
+        (new ReflectionMethod($controller, 'applySearch'))->invoke($controller, $query, 'PNR-1');
+        $page = $query->paginate(1, ['*'], 'page', 1)->withQueryString();
+
+        $this->assertSame(2, $page->total());
+        $this->assertSame([101], $page->getCollection()->pluck('id')->all());
+        parse_str(parse_url($page->nextPageUrl(), PHP_URL_QUERY), $parameters);
+        $this->assertSame([
+            'search' => 'PNR-1', 'sort' => 'desc', 'status' => 'to_validate', 'travel_date' => '2026-10-14', 'page' => '2',
+        ], $parameters);
+    }
+
+    private function seedSortingRecords(): void
+    {
+        $this->seedEligibilityRecords();
+        DB::table('schedules')->where('id', 2)->update(['start_from' => '06:30:00']);
+        DB::table('booked_tickets')->where('id', 2)->update(['date_of_journey' => '2026-10-14']);
+        DB::table('slip_series_numbers')->insert(['id' => 95, 'booked_ticket_id' => 1, 'seat' => 'D11']);
+        DB::table('booked_tickets')->insert([
+            'id' => 11, 'user_id' => 10, 'status' => Status::BOOKED_APPROVED,
+            'trip_id' => 1, 'date_of_journey' => '2026-10-15', 'pnr_number' => 'PNR-11',
+        ]);
+        DB::table('slip_series_numbers')->insert(['id' => 90, 'booked_ticket_id' => 11, 'seat' => 'D12']);
+        DB::table('deposits')->insert(['id' => 22, 'booked_ticket_id' => 11, 'status' => Status::PAYMENT_SUCCESS]);
+    }
+
     private function controller(): OnlineTicketValidationController
     {
         return new OnlineTicketValidationController(

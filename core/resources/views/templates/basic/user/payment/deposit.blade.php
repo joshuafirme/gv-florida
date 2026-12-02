@@ -151,6 +151,10 @@
                                     </div>
                                     <div>
                                         <label class="flow-label">Passenger Type</label>
+                                        @if (!$isKioskBooking)
+                                            <input type="text" class="flow-input" value="Regular" readonly
+                                                aria-label="Passenger Type">
+                                        @else
                                         <div class="passenger-type-dropdown">
                                             <select class="passenger-type-select" tabindex="-1" aria-hidden="true">
                                                 <option value="regular" data-type="regular" data-discount-id="">Regular</option>
@@ -191,6 +195,7 @@
                                                 @endif
                                             </div>
                                         </div>
+                                        @endif
                                     </div>
                                 </div>
 

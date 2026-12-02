@@ -35,12 +35,14 @@ class OnlineTicketValidationController extends Controller
             'status' => ['nullable', Rule::in(['all', 'to_validate', 'validated'])],
             'travel_date' => 'nullable|date_format:Y-m-d',
             'departure_time' => 'nullable|date_format:H:i',
+            'sort' => ['nullable', Rule::in(['asc', 'desc'])],
         ]);
         $pageTitle = 'Online Ticket Validation';
         $search = trim((string) ($validated['search'] ?? ''));
         $status = $validated['status'] ?? 'all';
         $travelDate = $validated['travel_date'] ?? '';
         $departureTime = $validated['departure_time'] ?? '';
+        $sort = $validated['sort'] ?? 'desc';
 
         $countRow = $this->eligibleTicketsQuery($travelDate, $departureTime)
             ->reorder()
@@ -55,11 +57,10 @@ class OnlineTicketValidationController extends Controller
             'to_validate' => (int) ($countRow?->to_validate_count ?? 0),
             'validated' => (int) ($countRow?->validated_count ?? 0),
         ];
-        $query = $this->eligibleTicketsQuery($travelDate, $departureTime)
+        $query = $this->eligibleTicketsQuery($travelDate, $departureTime, $sort)
             ->when($status === 'to_validate', fn ($query) => $query->whereNull('validation_record.validated_at'))
             ->when($status === 'validated', fn ($query) => $query->whereNotNull('validation_record.validated_at'))
-            ->with($this->indexRelations())
-            ->latest('slip_series_numbers.id');
+            ->with($this->indexRelations());
 
         if ($search !== '') {
             $this->applySearch($query, $search);
@@ -78,6 +79,7 @@ class OnlineTicketValidationController extends Controller
             'status',
             'travelDate',
             'departureTime',
+            'sort',
             'counts'
         ));
     }
@@ -225,7 +227,7 @@ class OnlineTicketValidationController extends Controller
         ]);
     }
 
-    private function eligibleTicketsQuery(?string $travelDate = null, ?string $departureTime = null): Builder
+    private function eligibleTicketsQuery(?string $travelDate = null, ?string $departureTime = null, ?string $sort = null): Builder
     {
         $query = SlipSeriesNumber::query()
             ->join('booked_tickets as validation_ticket', 'validation_ticket.id', '=', 'slip_series_numbers.booked_ticket_id')
@@ -273,13 +275,23 @@ class OnlineTicketValidationController extends Controller
             $query->where('validation_ticket.date_of_journey', $travelDate);
         }
 
+        if ($departureTime || $sort) {
+            $query->leftJoin('trips as validation_trip', 'validation_trip.id', '=', 'validation_ticket.trip_id')
+                ->leftJoin('schedules as validation_schedule', 'validation_schedule.id', '=', 'validation_trip.schedule_id');
+        }
+
         if ($departureTime) {
-            $query->join('trips as validation_trip', 'validation_trip.id', '=', 'validation_ticket.trip_id')
-                ->join('schedules as validation_schedule', 'validation_schedule.id', '=', 'validation_trip.schedule_id')
-                ->where(
-                    'validation_schedule.start_from',
-                    Carbon::createFromFormat('H:i', $departureTime)->format('H:i:s')
-                );
+            $query->where(
+                'validation_schedule.start_from',
+                Carbon::createFromFormat('H:i', $departureTime)->format('H:i:s')
+            );
+        }
+
+        if ($sort) {
+            $query->orderBy('validation_ticket.date_of_journey', $sort)
+                ->orderByRaw('validation_schedule.start_from IS NULL')
+                ->orderBy('validation_schedule.start_from', $sort)
+                ->orderBy('slip_series_numbers.id', $sort);
         }
 
         return $query->select('slip_series_numbers.*');
