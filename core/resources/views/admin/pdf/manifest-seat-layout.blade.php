@@ -63,7 +63,7 @@
         .manifest-seat.pending-payment .manifest-seat-status { color: #c83262; }
         .manifest-seat.online-booking:not(.pending-payment) { background: #eef9ff; box-shadow: inset 4px 0 #35b9e8; }
         .manifest-seat.online-booking:not(.pending-payment) .manifest-seat-status { color: #168bb6; }
-        .manifest-seat.admin-locked { background: #fff8e8; box-shadow: inset 4px 0 #e6a126; }
+        .manifest-seat.admin-locked { background: #fff8e8; box-shadow: inset 4px 0 #e6a126; display: grid; grid-template-columns: 1fr auto; grid-template-rows: auto 1fr; }
         .manifest-seat.admin-locked .manifest-seat-number,
         .manifest-seat.admin-locked .manifest-seat-status { color: #955400; }
         .manifest-seat.disabled { background: #f2f3f5; color: #9ba2ad; }
@@ -77,10 +77,10 @@
         .manifest-passenger-dropoff { color: #111; font-size: 18px; font-weight: 800; line-height: 1.12; text-align: right; text-transform: uppercase; }
         .manifest-km-post { font-size: 23px; white-space: nowrap; }
         .manifest-type { background: #fff7df; border: 1px solid #efc75a; border-radius: 5px; color: #9a6500; display: inline-block; font-size: 9px; font-weight: 700; margin-top: 7px; padding: 3px 7px; text-transform: uppercase; }
-        .manifest-lock-details { color: #744500; margin-top: 18px; }
-        .manifest-lock-details strong { display: block; font-size: 13px; text-transform: uppercase; }
-        .manifest-lock-details span { display: block; font-size: 11px; margin-top: 5px; }
-        .manifest-lock-details .manifest-lock-reason { font-size: 13px; font-weight: 600; line-height: 1.35; }
+        .manifest-lock-details { align-self: end; color: #442900; grid-column: 1 / -1; overflow-wrap: anywhere; padding-top: 12px; }
+        .manifest-lock-details .manifest-lock-label { display: block; font-size: 11px; margin-top: 7px; text-align: right; text-transform: uppercase; }
+        .manifest-lock-details span { display: block; font-size: 14px; font-weight: 700; line-height: 1.3; margin-top: 5px; }
+        .manifest-lock-details .manifest-lock-reason { font-size: 16px; font-weight: 700; line-height: 1.3; }
         .manifest-pending-details { color: #9f224a; margin-top: 15px; }
         .manifest-pending-details strong { display: block; font-size: 13px; text-transform: uppercase; }
         .manifest-pending-details span { color: #8d5366; display: block; font-size: 11px; margin-top: 5px; }
@@ -88,70 +88,62 @@
         .manifest-seat.filtered { opacity: .18; }
         @media (max-width: 700px) { .manifest-toolbar { align-items: flex-start; flex-direction: column; } .manifest-page { border-radius: 0; margin: 0; padding: 22px 14px; } .manifest-info { grid-template-columns: repeat(2, 1fr); } .manifest-passenger { display: block; } .manifest-passenger-dropoff { font-size: 15px; margin-top: 7px; text-align: left; } .manifest-reference { font-size: 23px; } .manifest-km-post { font-size: 18px; } }
         @media print {
-            html, body { background: #fff; height: 100%; width: 100%; }
+            html, body { background: #fff; height: 100%; width: 100%; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
             body { padding: 10mm; }
             .manifest-toolbar, .manifest-search-note { display: none !important; }
             .manifest-page { border-radius: 0; height: auto; margin: 0; max-width: none; min-height: 0; overflow: visible; padding: 0; width: 100%; }
             .manifest-header { padding-bottom: 6px; }
-            .manifest-header h1 { font-size: 15px; }
-            .manifest-header p { font-size: 9px; margin-top: 3px; }
+            .manifest-header h1 { font-size: 18px; }
+            .manifest-header p { font-size: 11px; margin-top: 3px; }
             .manifest-info { gap: 6px; grid-template-columns: 1.25fr .8fr 1.1fr .65fr; padding: 7px 0 6px; }
-            .manifest-label { font-size: 7px; }
-            .manifest-info strong { font-size: 9px; margin-top: 1px; }
+            .manifest-label { font-size: 8px; }
+            .manifest-info strong { font-size: 10px; margin-top: 1px; }
             .manifest-stats { gap: 4px; margin-bottom: 6px; }
-            .manifest-stat { font-size: 7px; padding: 2px 5px; }
-            .manifest-decks { break-inside: avoid; page-break-inside: avoid; width: 100%; }
-            .manifest-deck { border-radius: 0; break-inside: avoid; margin-bottom: 5px; overflow: hidden; page-break-inside: avoid; width: 100%; }
+            .manifest-stat { font-size: 8px; padding: 2px 5px; }
+            .manifest-decks { width: 100%; }
+            .manifest-deck { border-radius: 0; margin-bottom: 5px; overflow: visible; width: 100%; }
             .manifest-deck:last-child { margin-bottom: 0; }
             .manifest-deck-title { background: #1d2939 !important; break-after: avoid; color: #fff !important; display: block !important; font-size: 10px; line-height: 1.2; padding: 5px 7px; page-break-after: avoid; position: relative; visibility: visible !important; }
             .manifest-seat-grid { overflow: visible; }
-            .manifest-seat-row { break-inside: avoid; height: var(--manifest-print-row-height); min-height: var(--manifest-print-row-height); min-width: 0; page-break-inside: avoid; width: 100%; }
+            .manifest-seat-row { break-inside: avoid; min-height: var(--manifest-print-row-height); min-width: 0; page-break-inside: avoid; width: 100%; }
             .manifest-seat-group { min-width: 0; }
             .manifest-aisle { flex-basis: 54px; }
             .manifest-aisle::after { bottom: 5px; top: 5px; }
-            .manifest-seat { break-inside: avoid; height: 100%; min-height: 0; overflow: hidden; overflow-wrap: anywhere; padding: 5px 6px; page-break-inside: avoid; }
+            .manifest-seat { break-inside: avoid; min-height: var(--manifest-print-row-height); overflow-wrap: anywhere; padding: 5px 6px; page-break-inside: avoid; }
             .manifest-seat.comfort-room::before { height: calc(var(--manifest-print-row-height) * var(--cr-row-span)); }
-            .manifest-seat-empty { height: 100%; min-height: 0; }
-            .manifest-seat-number { font-size: 15px; }
-            .manifest-seat-status { font-size: 6px; }
-            .manifest-passenger { display: block; margin-top: 3px; }
+            .manifest-seat-empty { min-height: var(--manifest-print-row-height); }
+            .manifest-seat-number { font-size: 16px; }
+            .manifest-seat-status { font-size: 7px; }
+            .manifest-passenger { gap: 4px; grid-template-columns: minmax(0, 1fr) minmax(0, .9fr); margin-top: 3px; }
             .manifest-reference { font-size: 15px; overflow-wrap: anywhere; }
-            .manifest-passenger-name { font-size: 8px; margin-top: 2px; }
-            .manifest-passenger-id { font-size: 6px; margin-top: 1px; }
-            .manifest-passenger-dropoff { font-size: 9px; margin-top: 3px; overflow-wrap: anywhere; text-align: left; }
-            .manifest-km-post { font-size: 12px; white-space: normal; }
-            .manifest-type { font-size: 6px; margin-top: 2px; padding: 1px 3px; }
-            .manifest-lock-details { margin-top: 6px; }
-            .manifest-lock-details strong { font-size: 7px; }
-            .manifest-lock-details span { font-size: 6px; margin-top: 2px; }
-            .manifest-lock-details .manifest-lock-reason { font-size: 7px; line-height: 1.2; }
+            .manifest-passenger-name { font-size: 10px; margin-top: 2px; }
+            .manifest-passenger-id { font-size: 8px; margin-top: 1px; }
+            .manifest-passenger-dropoff { font-size: 10px; margin-top: 3px; overflow-wrap: anywhere; text-align: right; }
+            .manifest-km-post { font-size: 13px; white-space: normal; }
+            .manifest-type { font-size: 7px; margin-top: 2px; padding: 1px 3px; }
+            .manifest-lock-details { padding-top: 3px; }
+            .manifest-lock-details .manifest-lock-label { font-size: 8px; margin-top: 3px; }
+            .manifest-lock-details span { font-size: 10px; margin-top: 2px; }
+            .manifest-lock-details .manifest-lock-reason { font-size: 10px; line-height: 1.15; }
             .manifest-pending-details { margin-top: 5px; }
-            .manifest-pending-details strong { font-size: 7px; }
-            .manifest-pending-details span { font-size: 6px; margin-top: 2px; }
+            .manifest-pending-details strong { font-size: 9px; }
+            .manifest-pending-details span { font-size: 9px; margin-top: 2px; }
             .manifest-seat.filtered { opacity: 1; }
             .manifest-page--dense .manifest-seat { padding: 3px 4px; }
             .manifest-page--dense .manifest-seat-number { font-size: 13px; }
             .manifest-page--dense .manifest-reference { font-size: 13px; }
-            .manifest-page--dense .manifest-passenger-name { font-size: 7px; }
-            .manifest-page--dense .manifest-passenger-id { font-size: 5.5px; }
-            .manifest-page--dense .manifest-passenger-dropoff { font-size: 8px; margin-top: 2px; }
-            .manifest-page--dense .manifest-km-post { font-size: 10px; }
+            .manifest-page--dense .manifest-passenger-name { font-size: 9px; }
+            .manifest-page--dense .manifest-passenger-dropoff { font-size: 9px; margin-top: 2px; }
+            .manifest-page--dense .manifest-km-post { font-size: 12px; }
             .manifest-page--compact .manifest-seat { padding: 2px 3px; }
-            .manifest-page--compact .manifest-seat-number { font-size: 11px; }
-            .manifest-page--compact .manifest-seat-status { font-size: 5px; }
+            .manifest-page--compact .manifest-seat-number { font-size: 14px; }
             .manifest-page--compact .manifest-passenger { margin-top: 1px; }
-            .manifest-page--compact .manifest-reference { font-size: 11px; }
-            .manifest-page--compact .manifest-passenger-name { font-size: 6px; margin-top: 1px; }
-            .manifest-page--compact .manifest-passenger-id { font-size: 5px; margin-top: 0; }
-            .manifest-page--compact .manifest-passenger-dropoff { font-size: 7px; margin-top: 1px; }
-            .manifest-page--compact .manifest-km-post { font-size: 9px; }
-            .manifest-page--compact .manifest-type { font-size: 5px; margin-top: 1px; }
-            .manifest-page--compact .manifest-lock-details { margin-top: 2px; }
-            .manifest-page--compact .manifest-lock-details strong,
-            .manifest-page--compact .manifest-pending-details strong,
-            .manifest-page--compact .manifest-pending-details span { font-size: 5px; margin-top: 1px; }
-            .manifest-page--compact .manifest-lock-details span { font-size: 5px; margin-top: 1px; }
-            .manifest-page--compact .manifest-lock-details .manifest-lock-reason { font-size: 6px; }
+            .manifest-page--compact .manifest-reference { font-size: 12px; }
+            .manifest-page--compact .manifest-passenger-name { font-size: 8.5px; margin-top: 1px; }
+            .manifest-page--compact .manifest-passenger-id { font-size: 7px; margin-top: 0; }
+            .manifest-page--compact .manifest-passenger-dropoff { font-size: 8.5px; margin-top: 1px; }
+            .manifest-page--compact .manifest-km-post { font-size: 11px; }
+            .manifest-page--compact .manifest-type { margin-top: 1px; }
             @page { margin: 0; size: legal portrait; }
         }
     </style>
@@ -263,11 +255,11 @@
                                             @elseif ($lockedSeat)
                                                 <span class="manifest-seat-status"><i class="fas fa-lock"></i> Admin Locked</span>
                                                 <div class="manifest-lock-details">
-                                                    <strong>Reserved for internal use</strong>
                                                     <span class="manifest-lock-reason">Reason: {{ $lockedSeat['reason'] }}</span>
                                                     @if ($lockedSeat['authorized_by'])
-                                                        <span>Checked/Verified By: {{ $lockedSeat['authorized_by'] }}</span>
+                                                        <span class="manifest-lock-verifier">Checked/Verified By: {{ $lockedSeat['authorized_by'] }}</span>
                                                     @endif
+                                                    <strong class="manifest-lock-label">Reserved for internal use</strong>
                                                 </div>
                                             @elseif ($manifest)
                                                 @if ($manifest['pending_payment'])
