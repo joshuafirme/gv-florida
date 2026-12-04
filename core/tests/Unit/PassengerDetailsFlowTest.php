@@ -47,13 +47,16 @@ class PassengerDetailsFlowTest extends TestCase
         $this->assertStringContainsString('json_encode($data', $compiled);
     }
 
-    public function test_online_passenger_type_is_readonly_regular_and_kiosk_keeps_discount_choices(): void
+    public function test_online_passenger_type_is_disabled_regular_and_kiosk_keeps_discount_choices(): void
     {
         $view = file_get_contents(resource_path('views/templates/basic/user/payment/deposit.blade.php'));
         $controller = file_get_contents(app_path('Http/Controllers/Gateway/PaymentController.php'));
 
         $this->assertStringContainsString('@if (!$isKioskBooking)', $view);
-        $this->assertStringContainsString('class="flow-input" value="Regular" readonly', $view);
+        $this->assertStringContainsString('class="flow-input passenger-type-disabled" value="Regular" disabled tabindex="-1"', $view);
+        $this->assertStringContainsString('.flow-input.passenger-type-disabled:disabled {', $view);
+        $this->assertStringContainsString('background-color: #f1f3f5;', $view);
+        $this->assertStringContainsString('user-select: none;', $view);
         $this->assertStringContainsString('class="passenger-type-dropdown"', $view);
         $this->assertStringContainsString('value="discounted-{{ $discount[\'id\'] }}"', $view);
         $this->assertStringContainsString('const discountsEnabled = @json($isKioskBooking);', $view);

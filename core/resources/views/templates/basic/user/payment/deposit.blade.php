@@ -152,7 +152,7 @@
                                     <div>
                                         <label class="flow-label">Passenger Type</label>
                                         @if (!$isKioskBooking)
-                                            <input type="text" class="flow-input" value="Regular" readonly
+                                            <input type="text" class="flow-input passenger-type-disabled" value="Regular" disabled tabindex="-1"
                                                 aria-label="Passenger Type">
                                         @else
                                         <div class="passenger-type-dropdown">
@@ -598,6 +598,18 @@
         .flow-input:focus {
             border-color: var(--booking-primary);
             box-shadow: 0 0 0 3px var(--booking-primary-focus);
+        }
+
+        .flow-input.passenger-type-disabled:disabled {
+            background-color: #f1f3f5;
+            border-color: #dfe3e8;
+            box-shadow: none;
+            color: #6b7280;
+            cursor: not-allowed;
+            opacity: 1;
+            -webkit-text-fill-color: #6b7280;
+            -webkit-user-select: none;
+            user-select: none;
         }
 
         .flow-input.is-invalid {
