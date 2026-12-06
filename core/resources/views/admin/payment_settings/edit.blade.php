@@ -69,7 +69,7 @@
                                     value="{{ old("gateways.{$key}.max_amount", getAmount($setting['currency']->max_amount)) }}" required>
                             </div>
                             <div class="col-sm-4 col-lg-1">
-                                <label class="form-label">Fixed Fee</label>
+                                <label class="form-label">Fixed Fee (Per Ticket)</label>
                                 <input type="number" class="form-control" min="0" step="0.01"
                                     name="gateways[{{ $key }}][fixed_charge]"
                                     value="{{ old("gateways.{$key}.fixed_charge", getAmount($setting['currency']->fixed_charge)) }}" required>

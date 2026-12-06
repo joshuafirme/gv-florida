@@ -462,6 +462,7 @@ class UserController extends Controller
             'discount_amount' => showAmount($fareSummary['discount_amount']),
             'passenger_names' => collect($ticket->passenger_manifest ?: [])->pluck('name')->filter()->implode(', ') ?: '-',
             'payment_fee' => showAmount($paymentFee),
+            'payment_fee_computation' => $payment?->paymentFeeComputation() ?: '',
             'total_amount' => showAmount($totalAmount),
             'qr_code_url' => filled($ticket->pnr_number)
                 ? route('user.ticket.qr-code', $ticket->id)

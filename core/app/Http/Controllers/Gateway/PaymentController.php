@@ -428,8 +428,12 @@ class PaymentController extends Controller
                 $ticket->passenger_manifest = $manifest;
                 $ticket->save();
                 $discountedSubtotal = max($ticket->sub_total - $discountAmount, 0);
-                $charge = $gate->fixed_charge + ($discountedSubtotal * $gate->percent_charge / 100);
                 $deposit ??= (new Deposit())->forceFill(['trx' => generateReqID(), 'created_at' => $ticket->created_at ?: now()]);
+                // Unconfigured recovery placeholders are new payments, not historical charges.
+                if (!$deposit->exists || !(int) $deposit->method_code || $deposit->fee_breakdown) {
+                    $deposit->applyPerTicketFees((float) $gate->fixed_charge, (float) $gate->percent_charge, $discountedSubtotal, count($seats));
+                }
+                $charge = (float) $deposit->charge;
                 $deposit->forceFill([
                     'user_id' => $user?->id,
                     'booked_ticket_id' => $ticket->id,

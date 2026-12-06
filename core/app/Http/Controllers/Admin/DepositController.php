@@ -594,6 +594,8 @@ class DepositController extends Controller
             'departure_time' => Carbon::parse($ticket->trip->schedule->start_from)->format('g:i A'),
             'travel_date' => Carbon::parse($ticket->date_of_journey)->format('D, M d, Y'),
             'amount' => (float) $deposit->final_amount,
+            'payment_fee' => (float) $deposit->charge,
+            'payment_fee_computation' => $deposit->paymentFeeComputation(),
             'discount_amount' => (float) $tickets->sum('discount_amount'),
             'can_adjust_discounts' => $ticket->isKioskBooking(),
             'passenger_name' => $fallbackPassengerName,

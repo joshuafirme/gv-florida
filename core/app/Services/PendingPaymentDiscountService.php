@@ -141,7 +141,16 @@ class PendingPaymentDiscountService
                 ->where('currency', $deposit->method_currency)
                 ->first();
 
-            if ($gatewayCurrency) {
+            if ($deposit->fee_breakdown) {
+                $deposit->applyPerTicketFees(
+                    (float) $deposit->fee_breakdown['fixed_fee_per_ticket'],
+                    (float) $deposit->fee_breakdown['percentage'],
+                    $subtotal,
+                    $seats->count()
+                );
+                $charge = (float) $deposit->charge;
+                $rate = (float) ($deposit->rate ?: 1);
+            } elseif ($gatewayCurrency) {
                 $charge = (float) $gatewayCurrency->fixed_charge
                     + ($subtotal * (float) $gatewayCurrency->percent_charge / 100);
                 $rate = (float) ($gatewayCurrency->rate ?: $deposit->rate ?: 1);

@@ -60,6 +60,8 @@
                 $(this).text(ticket[key] || '-');
             });
             setStatus('#ticketModalTicketStatus', ticket.ticket_status, ticket.ticket_tone);
+            $('[data-ticket-fee-computation]').text(ticket.payment_fee_computation || '')
+                .toggleClass('d-none', !ticket.payment_fee_computation);
             setStatus('#ticketModalPaymentStatus', ticket.payment_status, ticket.payment_tone);
             setModalQr(ticket.qr_code_url);
             setModalLink('#ticketModalPay', ticket.can_pay ? ticket.pay_url : null);

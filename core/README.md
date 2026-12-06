@@ -101,3 +101,17 @@ php artisan paynamics:reconcile EXAMPLE-PNR --recover-attempts --apply
 ```
 
 The `--apply` operation can update payment/booking status and send confirmation notifications. It does not collect money. Older overwritten Request IDs can only be recovered automatically when the original merchant payload links them to that exact PNR. If those files are unavailable, obtain the merchant Request ID-to-PNR mapping from Paynamics for staff review; do not guess or ask the passenger to pay again. Test real callback delivery and merchant queries in the configured Paynamics environment before production rollout.
+
+## Per-Ticket Payment Fees
+
+Before using the per-ticket fixed fee calculation, apply the additive schema migration:
+
+```sh
+php artisan migrate --path=database/migrations/2026_12_06_000001_add_payment_fee_breakdown_to_deposits.php --force
+```
+
+New online and kiosk booking payments charge `(fixed fee x ticket count) + (discounted fare subtotal x percentage / 100)` for Cash and Paynamics. The existing conversion rate is applied to the resulting payable total. The saved `fee_breakdown` records the count, fixed fee, percentage, and subtotal used to calculate each new payment. Payment lists, details, cashier modals, booking confirmations, transaction details, and vouchers use this saved snapshot for the displayed computation, rather than the current gateway settings.
+
+Unconfigured online recovery placeholders (`method_code = 0`) receive the per-ticket fee when a payment method is first selected. The existing payment record, transaction reference, and expiry deadline are retained, and payment attempts already submitted to Paynamics are resumed without recalculating their charge.
+
+There is no data backfill or repricing of existing payments. Old records have a null snapshot and retain their stored charge without an inferred per-ticket breakdown. Existing legacy cashier discount calculations remain unchanged; new payments retain their captured per-ticket fee policy when a cashier adds or removes a discount. Generic API deposits without a booking/ticket association are not treated as multi-ticket bookings.
