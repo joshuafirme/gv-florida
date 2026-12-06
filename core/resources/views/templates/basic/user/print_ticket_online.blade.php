@@ -452,6 +452,11 @@
                                     <tr><td>Final Fare</td><td>{{ $money($fareSummary['fare']) }}</td></tr>
                                 @endif
                                 <tr><td>Payment fee</td><td>{{ $money($paymentFee) }}</td></tr>
+                                @if ($payment?->paymentFeeComputation())
+                                    <tr><td colspan="2" style="white-space: normal; text-align: left;">
+                                        @include('partials.payment-fee-computation', ['deposit' => $payment])
+                                    </td></tr>
+                                @endif
                             </table>
                             <div class="total-row">
                                 <table><tr><td>{{ $isPaid ? 'Total Paid' : 'Total Amount' }}</td><td>{{ $money($totalPaid) }}</td></tr></table>

@@ -212,6 +212,15 @@
                             <strong class="ticket-price">{{ showAmount($passenger['fare'] ?? $ticket->unit_price) }}</strong>
                         </div>
                     @endforeach
+                    @if ($deposit->fee_breakdown)
+                        <div class="ticket-row">
+                            <div class="ticket-copy">
+                                <strong>Payment fee</strong>
+                                @include('partials.payment-fee-computation')
+                            </div>
+                            <strong class="ticket-price">{{ showAmount($deposit->charge) }}</strong>
+                        </div>
+                    @endif
                     <div class="ticket-total">
                         <span>Total</span>
                         <strong>{{ showAmount($deposit->final_amount) }}</strong>

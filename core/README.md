@@ -64,3 +64,15 @@ If you discover a security vulnerability within Laravel, please send an e-mail t
 ## License
 
 The Laravel framework is open-sourced software licensed under the [MIT license](https://opensource.org/licenses/MIT).
+
+## Per-Ticket Payment Fees
+
+Before using the per-ticket fixed fee calculation, apply the additive schema migration:
+
+```sh
+php artisan migrate --path=database/migrations/2026_12_06_000001_add_payment_fee_breakdown_to_deposits.php --force
+```
+
+New online and kiosk booking payments charge `(fixed fee x ticket count) + (discounted fare subtotal x percentage / 100)` for Cash and Paynamics. The existing conversion rate is applied to the resulting payable total. The saved `fee_breakdown` records the count, fixed fee, percentage, and subtotal used to calculate each new payment. Payment lists, details, cashier modals, booking confirmations, transaction details, and vouchers use this saved snapshot for the displayed computation, rather than the current gateway settings.
+
+There is no data backfill or repricing of existing payments. Old records have a null snapshot and retain their stored charge without an inferred per-ticket breakdown. Existing legacy cashier discount calculations remain unchanged; new payments retain their captured per-ticket fee policy when a cashier adds or removes a discount. Generic API deposits without a booking/ticket association are not treated as multi-ticket bookings.

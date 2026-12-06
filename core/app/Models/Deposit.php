@@ -11,6 +11,7 @@ class Deposit extends Model
 
     protected $casts = [
         'detail' => 'object',
+        'fee_breakdown' => 'array',
         'completed_at' => 'datetime',
         'processing_started_at' => 'datetime',
         'processing_lease_expires_at' => 'datetime',
@@ -63,6 +64,49 @@ class Deposit extends Model
     public function userDiscount()
     {
         return $this->hasOne(UserDiscount::class, 'deposit_id');
+    }
+
+    public function applyPerTicketFees(float $fixedFee, float $percentage, float $subtotal, int $ticketCount): void
+    {
+        if ($ticketCount < 1) {
+            throw new \InvalidArgumentException('At least one ticket is required to calculate payment fees.');
+        }
+
+        $this->fee_breakdown = [
+            'ticket_count' => $ticketCount,
+            'fixed_fee_per_ticket' => $fixedFee,
+            'percentage' => $percentage,
+            'fare_subtotal' => $subtotal,
+        ];
+        $this->charge = ($fixedFee * $ticketCount) + ($subtotal * $percentage / 100);
+    }
+
+    public function paymentFeeComputation(): string
+    {
+        $breakdown = $this->fee_breakdown;
+        if (!is_array($breakdown) || empty($breakdown['ticket_count'])) {
+            return '';
+        }
+        $count = (int) $breakdown['ticket_count'];
+        $fixed = (float) $breakdown['fixed_fee_per_ticket'];
+        $percentage = (float) $breakdown['percentage'];
+        $subtotal = (float) $breakdown['fare_subtotal'];
+        $fixedTotal = $fixed * $count;
+        $percentageTotal = $subtotal * $percentage / 100;
+
+        // Never describe a manually changed payment using an outdated fee snapshot.
+        if (abs(round($fixedTotal + $percentageTotal, 2) - round((float) $this->charge, 2)) > 0.005) {
+            return '';
+        }
+        $lines = [];
+        if ($fixed > 0) {
+            $lines[] = $count.' '.($count === 1 ? 'ticket' : 'tickets').' x '.number_format($fixed, 2).' = '.number_format($fixedTotal, 2);
+        }
+        if ($percentage > 0) {
+            $lines[] = rtrim(rtrim(number_format($percentage, 4, '.', ''), '0'), '.').'% x '.number_format($subtotal, 2).' = '.number_format($percentageTotal, 2);
+        }
+
+        return implode('; ', $lines);
     }
 
     public function methodName()

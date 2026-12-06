@@ -388,9 +388,6 @@ class PaymentController extends Controller
         // }
 
         $discountedSubtotal = max($bookedTicket->sub_total - $discountAmount, 0);
-        $charge = $gate->fixed_charge + ($discountedSubtotal * $gate->percent_charge / 100);
-        $payable = $discountedSubtotal + $charge;
-        $finalAmount = $payable * $gate->rate;
 
 
         $deposit = Deposit::where('booked_ticket_id', $bookedTicket->id)->first();
@@ -399,6 +396,11 @@ class PaymentController extends Controller
 
             $deposit->trx = generateReqID();
         }
+        if (!$deposit->exists || $deposit->fee_breakdown) {
+            $deposit->applyPerTicketFees((float) $gate->fixed_charge, (float) $gate->percent_charge, $discountedSubtotal, count($seats));
+        }
+        $charge = (float) $deposit->charge;
+        $finalAmount = ($discountedSubtotal + $charge) * $gate->rate;
         $expirationStartsAt = $deposit->created_at ?: now();
         if (!$deposit->exists) {
             $deposit->created_at = $expirationStartsAt;

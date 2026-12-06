@@ -16,6 +16,7 @@
                                 </li>
                                 <li>
                                     @lang('Charge:') <span class="text--danger">{{ showAmount($data->charge) }}</span>
+                                    @include('partials.payment-fee-computation', ['deposit' => $data])
                                 </li>
                                 <li>
                                     @lang('Payable:') <span class="text--warning">{{ showAmount($data->amount + $data->charge) }}</span>

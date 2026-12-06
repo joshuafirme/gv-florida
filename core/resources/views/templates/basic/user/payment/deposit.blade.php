@@ -10,6 +10,10 @@
     $seatCount = count($seats);
     $seatWord = $seatCount === 1 ? 'seat' : 'seats';
     $unitPrice = getAmount($bookedTicket->unit_price);
+    $existingPayment = $bookedTicket->payment_record;
+    $retainedPaymentFee = $existingPayment && !$existingPayment->fee_breakdown
+        ? (float) $existingPayment->charge
+        : null;
     $discountOptions = $discounts
         ->map(function ($discount) {
             return [
@@ -1291,6 +1295,7 @@
             const seats = @json($seats);
             const unitPrice = Number(@json($unitPrice));
             const discountsEnabled = @json($isKioskBooking);
+            const retainedPaymentFee = @json($retainedPaymentFee);
             let passengerManifest = [];
             let totals = {
                 subtotal: Number(@json(getAmount($bookedTicket->sub_total))),
@@ -1611,7 +1616,7 @@
 
                 $('.js-fare-passengers').html(passengerRows);
                 $('.js-fare-computation').html(
-                    `<div class="fare-computation-row"><span>Regular fare &times; ${passengerManifest.length}</span><strong>${money(totals.subtotal)}</strong></div>${discountRows}<div class="fare-computation-row js-processing-row ${totals.charge > 0 ? '' : 'd-none'}"><span>Processing fee</span><strong class="js-processing-charge">${money(totals.charge)}</strong></div>`
+                    `<div class="fare-computation-row"><span>Regular fare &times; ${passengerManifest.length}</span><strong>${money(totals.subtotal)}</strong></div>${discountRows}<div class="fare-computation-row js-processing-row ${totals.charge > 0 ? '' : 'd-none'}"><span>Payment fee<small class="js-payment-fee-computation d-block text-muted"></small></span><strong class="js-processing-charge">${money(totals.charge)}</strong></div>`
                 );
                 $('.js-total-label').text(`Total to pay (${passengerManifest.length} ${passengerManifest.length === 1 ? 'passenger' : 'passengers'})`);
                 $('.js-payment-total').text(money(totals.final));
@@ -1634,11 +1639,18 @@
 
                 const percentCharge = Number(gateway.percent_charge || 0);
                 const fixedCharge = Number(gateway.fixed_charge || 0);
-                totals.charge = (totals.payable / 100 * percentCharge) + fixedCharge;
+                const fixedTotal = fixedCharge * seats.length;
+                const percentageTotal = totals.payable / 100 * percentCharge;
+                totals.charge = percentageTotal + fixedTotal;
+                if (retainedPaymentFee !== null) totals.charge = retainedPaymentFee;
                 totals.final = (totals.payable + totals.charge) * Number(gateway.rate || 1);
 
                 $('input[name="currency"]').val(gateway.currency);
                 $('.js-processing-charge').text(money(totals.charge));
+                const feeLines = [];
+                if (retainedPaymentFee === null && fixedCharge > 0) feeLines.push(`${seats.length} ${seats.length === 1 ? 'ticket' : 'tickets'} x ${money(fixedCharge)} = ${money(fixedTotal)}`);
+                if (retainedPaymentFee === null && percentCharge > 0) feeLines.push(`${percentCharge}% x ${money(totals.payable)} = ${money(percentageTotal)}`);
+                $('.js-payment-fee-computation').text(feeLines.join('; '));
                 $('.js-processing-row').toggleClass('d-none', totals.charge <= 0);
                 $('.js-payment-total').text(money(totals.final));
                 $('.js-paynamics-channels').toggleClass('d-none', !isPaynamicsSelected());

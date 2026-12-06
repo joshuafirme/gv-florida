@@ -354,6 +354,10 @@
                                                     -{{ showAmount($discountAmount) }}</span>
                                                 <strong class="pending-final-fare">@lang('Final Fare'):
                                                     {{ showAmount($deposit->final_amount) }}</strong>
+                                                @if ($deposit->fee_breakdown)
+                                                    <span class="pending-cell-meta">@lang('Payment Fee'): {{ showAmount($deposit->charge) }}</span>
+                                                    @include('partials.payment-fee-computation')
+                                                @endif
                                                 <span
                                                     class="pending-cell-meta">{{ trans_choice(':count ticket|:count tickets', $seatCount, ['count' => $seatCount]) }}</span>
                                             </td>
@@ -483,6 +487,10 @@
                                                 @include('admin.deposit.partials.ticket-list', ['column' => 'passenger'])
                                             </td>
                                             <td class="{{ $status == 'pending' ? 'pending-amount-cell' : '' }}">
+                                                @if ($deposit->fee_breakdown)
+                                                    <span class="pending-cell-meta">@lang('Payment Fee'): {{ showAmount($deposit->charge) }}</span>
+                                                    @include('partials.payment-fee-computation')
+                                                @endif
                                                 @if ($status == 'pending')
                                                     <span class="pending-fare-line">@lang('Base Fare'):
                                                         {{ showAmount($deposit->amount) }}</span>
@@ -595,6 +603,10 @@
                         </div>
 
                         <div class="payment-amount-box">
+                            <div class="payment-detail-row d-none" data-payment-fee-row>
+                                <span>Payment fee<small class="d-block text-wrap" data-payment-fee-computation></small></span>
+                                <strong data-payment-fee-amount></strong>
+                            </div>
                             <div class="payment-discount-summary d-none" id="posDiscountSummary">
                                 <span>Discount applied</span>
                                 <strong id="posDiscountAmount"></strong>
@@ -659,6 +671,10 @@
                         </div>
 
                         <div class="payment-review-box mt-3">
+                            <div class="payment-detail-row d-none" data-payment-fee-row>
+                                <span>Payment fee<small class="d-block text-wrap" data-payment-fee-computation></small></span>
+                                <strong data-payment-fee-amount></strong>
+                            </div>
                             <div class="payment-detail-row"><span>Processed by</span><strong
                                     data-confirm="processed_by"></strong></div>
                             <div class="payment-detail-row"><span>Amount to be paid</span><strong
@@ -1845,6 +1861,9 @@
                     $('[data-pos="trip"]').text(payment.trip);
                     $('[data-pos="departure_time"]').text(payment.departure_time);
                     $('[data-pos-currency="amount"]').text(formatCurrency(payment.amount));
+                    $('[data-payment-fee-row]').toggleClass('d-none', !payment.payment_fee_computation);
+                    $('[data-payment-fee-computation]').text(payment.payment_fee_computation || '');
+                    $('[data-payment-fee-amount]').text(formatCurrency(payment.payment_fee || 0));
                     $('#processTicketRows').html(ticketRowsHtml(payment, true));
                     $('#posDiscountSummary').toggleClass('d-none', Number(payment.discount_amount || 0) <= 0);
                     $('#posDiscountAmount').text(`-${formatCurrency(payment.discount_amount)}`);

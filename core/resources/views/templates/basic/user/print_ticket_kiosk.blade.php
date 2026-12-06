@@ -118,6 +118,13 @@
                     <td class="title">Total Amount</td>
                     <td class="value"> {{ number_format($ticket->deposit->final_amount, 2) }} PHP</td>
                 </tr>
+                @if ($ticket->deposit->fee_breakdown)
+                    <tr>
+                        <td class="title">Payment Fee</td>
+                        <td class="value">{{ number_format($ticket->deposit->charge, 2) }} PHP</td>
+                    </tr>
+                    <tr><td colspan="2">@include('partials.payment-fee-computation', ['deposit' => $ticket->deposit])</td></tr>
+                @endif
 
                 <tr>
                     <td class="title">Method</td>

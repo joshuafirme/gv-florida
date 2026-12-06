@@ -108,7 +108,10 @@
                         @endif
                         <li class="list-group-item d-flex justify-content-between align-items-center">
                             @lang('Payment Fee')
-                            <span class="fw-bold">{{ showAmount($deposit->charge) }}</span>
+                            <span class="fw-bold text-end" style="min-width: 0; max-width: 70%;">
+                                {{ showAmount($deposit->charge) }}
+                                @include('partials.payment-fee-computation')
+                            </span>
                         </li>
                         <li class="list-group-item d-flex justify-content-between align-items-center">
                             @lang('After Charge')

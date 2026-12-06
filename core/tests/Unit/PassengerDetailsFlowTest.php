@@ -46,4 +46,13 @@ class PassengerDetailsFlowTest extends TestCase
         $this->assertStringNotContainsString('@forelse ($gatewayCurrency as $data)', $compiled);
         $this->assertStringContainsString('json_encode($data', $compiled);
     }
+
+    public function test_booking_summary_multiplies_the_fixed_fee_by_ticket_count(): void
+    {
+        $view = file_get_contents(resource_path('views/templates/basic/user/payment/deposit.blade.php'));
+        $this->assertStringContainsString('const fixedTotal = fixedCharge * seats.length;', $view);
+        $this->assertStringContainsString('totals.charge = percentageTotal + fixedTotal;', $view);
+        $this->assertStringContainsString('js-payment-fee-computation', $view);
+        $this->assertStringContainsString('if (retainedPaymentFee !== null) totals.charge = retainedPaymentFee;', $view);
+    }
 }

@@ -49,6 +49,7 @@ class PendingPaymentDiscountServiceTest extends TestCase
             $table->timestamp('completed_at')->nullable();
             $table->timestamps();
         });
+        (require database_path('migrations/2026_12_06_000001_add_payment_fee_breakdown_to_deposits.php'))->up();
 
         Schema::create('discounts', function (Blueprint $table) {
             $table->id();
@@ -179,6 +180,45 @@ class PendingPaymentDiscountServiceTest extends TestCase
         $this->expectException(ValidationException::class);
 
         $this->service->adjust($deposit->id, 'D1', 'apply', $discount->id, 'SC-001', $this->admin);
+    }
+
+    public function test_new_booking_retains_all_three_fixed_fees_when_discounts_are_added_and_removed(): void
+    {
+        [$ticket, $deposit] = $this->pendingKioskPayment();
+        $ticket->seats = ['D1', 'D2', 'D3'];
+        $ticket->sub_total = 6300;
+        $ticket->passenger_manifest = [...$ticket->passenger_manifest, $this->regularPassenger('D3', 'Passenger Three')];
+        $ticket->saveQuietly();
+        $deposit->amount = 6300;
+        $deposit->applyPerTicketFees(50, 0, 6300, 3);
+        $deposit->final_amount = 6450;
+        $deposit->save();
+        DB::table('gateway_currencies')->update(['fixed_charge' => 999, 'percent_charge' => 99, 'rate' => 2]);
+        $discount = Discount::create(['name' => 'Senior Citizen', 'percentage' => 20, 'status' => Status::ENABLE]);
+
+        $this->service->adjust($deposit->id, 'D1', 'apply', $discount->id, 'SC-001', $this->admin);
+        $deposit->refresh();
+        $this->assertSame(150.0, (float) $deposit->charge);
+        $this->assertSame(6030.0, (float) $deposit->final_amount);
+        $this->assertSame(3, $deposit->fee_breakdown['ticket_count']);
+        $this->assertSame('3 tickets x 50.00 = 150.00', $deposit->paymentFeeComputation());
+
+        $this->service->adjust($deposit->id, 'D1', 'remove', null, null, $this->admin);
+        $this->assertSame(150.0, (float) $deposit->fresh()->charge);
+        $this->assertSame(6450.0, (float) $deposit->fresh()->final_amount);
+    }
+
+    public function test_new_booking_percentage_fee_recalculates_without_discounting_the_fixed_fee(): void
+    {
+        [, $deposit] = $this->pendingKioskPayment();
+        $deposit->applyPerTicketFees(50, 2, 4200, 2);
+        $deposit->save();
+        $discount = Discount::create(['name' => 'Senior Citizen', 'percentage' => 20, 'status' => Status::ENABLE]);
+
+        $this->service->adjust($deposit->id, 'D1', 'apply', $discount->id, 'SC-001', $this->admin);
+        $deposit->refresh();
+        $this->assertSame(175.6, (float) $deposit->charge);
+        $this->assertSame(3955.6, (float) $deposit->final_amount);
     }
 
     private function pendingKioskPayment(?int $kioskId = 4): array
