@@ -320,6 +320,7 @@
         @endif
     </table>
 
+    @include('admin.partials.report-print-batch')
     <div class="section-title">Detail - Transactions</div>
     <table class="transactions-table">
         <colgroup>
@@ -372,8 +373,9 @@
         @if ($transactions->isNotEmpty())
             <tfoot>
                 <tr>
-                    <td colspan="10">Total - {{ $summary['transaction_count'] }} transactions</td>
-                    <td class="right {{ $summary['net_collection'] < 0 ? 'negative' : '' }}">{{ $summary['net_collection'] < 0 ? '-' : '' }}{{ showAmount(abs($summary['net_collection'])) }}</td>
+                    <td colspan="10">{{ ($printBatch['count'] ?? 1) > 1 ? 'Batch Total' : 'Total' }} - {{ $transactions->count() }} transactions</td>
+                    @php($detailTotal = $printBatch['amount'] ?? $summary['net_collection'])
+                    <td class="right {{ $detailTotal < 0 ? 'negative' : '' }}">{{ $detailTotal < 0 ? '-' : '' }}{{ showAmount(abs($detailTotal)) }}</td>
                     <td colspan="3"></td>
                 </tr>
             </tfoot>

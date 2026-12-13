@@ -167,7 +167,7 @@
         }
 
         .transaction-datetime {
-            white-space: nowrap;
+            white-space: normal;
             word-break: normal;
         }
     </style>
@@ -226,6 +226,7 @@
         </tbody>
     </table>
 
+    @include('admin.partials.report-print-batch')
     <div class="section-title">Detail - Transactions</div>
     <table>
         <colgroup>
@@ -244,18 +245,18 @@
         </colgroup>
         <thead>
             <tr>
-                <th><span class="column-label">Transaction<br>Date &amp; Time</span></th>
-                <th><span class="column-label">Source</span></th>
-                <th><span class="column-label">Reference<br>No.</span></th>
-                <th><span class="column-label">Passenger</span></th>
-                <th><span class="column-label">Departure</span></th>
-                <th><span class="column-label">Trip</span></th>
-                <th><span class="column-label">Seat<br>No.</span></th>
-                <th><span class="column-label">Drop-Off</span></th>
-                <th class="right"><span class="column-label">Payment<br>Details</span></th>
-                <th class="right"><span class="column-label">Discount /<br>Refund</span></th>
-                <th><span class="column-label">Status</span></th>
-                <th><span class="column-label">Reason</span></th>
+                <th style="width: 10%"><span class="column-label">Transaction<br>Date &amp; Time</span></th>
+                <th style="width: 4%"><span class="column-label">Source</span></th>
+                <th style="width: 7%"><span class="column-label">Reference<br>No.</span></th>
+                <th style="width: 8%"><span class="column-label">Passenger</span></th>
+                <th style="width: 10%"><span class="column-label">Departure</span></th>
+                <th style="width: 10%"><span class="column-label">Trip</span></th>
+                <th style="width: 4%"><span class="column-label">Seat<br>No.</span></th>
+                <th style="width: 7%"><span class="column-label">Drop-Off</span></th>
+                <th class="right" style="width: 8.5%"><span class="column-label">Payment<br>Details</span></th>
+                <th class="right" style="width: 7.5%"><span class="column-label">Discount /<br>Refund</span></th>
+                <th style="width: 8%"><span class="column-label">Status</span></th>
+                <th style="width: 16%"><span class="column-label">Reason</span></th>
             </tr>
         </thead>
         <tbody>
@@ -270,7 +271,8 @@
                 @endphp
                 <tr>
                     <td class="transaction-datetime">
-                        <strong>{{ $transaction->processed_at->format('M j, Y h:i A') }}</strong>
+                        <strong>{{ $transaction->processed_at->format('M j, Y') }}</strong>
+                        <span class="sub">{{ $transaction->processed_at->format('h:i A') }}</span>
                     </td>
                     <td>{{ $transaction->source ?: '-' }}</td>
                     <td class="reference">{{ $transaction->reference_no ?: '-' }}</td>
@@ -284,7 +286,8 @@
                         </span>
                     </td>
                     <td class="transaction-datetime">
-                        <strong>{{ $transaction->journey_date?->format('M j, Y') ?: '-' }} {{ $transaction->departure_time ? date('h:i A', strtotime($transaction->departure_time)) : '-' }}</strong>
+                        <strong>{{ $transaction->journey_date?->format('M j, Y') ?: '-' }}</strong>
+                        <span class="sub">{{ $transaction->departure_time ? date('h:i A', strtotime($transaction->departure_time)) : '-' }}</span>
                     </td>
                     <td>
                         <strong>{{ $transaction->trip_class ?: '-' }}</strong>
@@ -319,9 +322,10 @@
         </tbody>
         <tfoot>
             <tr>
-                <td colspan="8">Total - {{ $transactions->count() }} transactions</td>
+                <td colspan="8">{{ ($printBatch['count'] ?? 1) > 1 ? 'Batch Total' : 'Total' }} - {{ $transactions->count() }} transactions</td>
                 <td class="right">
-                    {{ $summary['net_collection'] < 0 ? '-' : '' }}{{ showAmount(abs($summary['net_collection'])) }}
+                    @php($detailTotal = $printBatch['amount'] ?? $summary['net_collection'])
+                    {{ $detailTotal < 0 ? '-' : '' }}{{ showAmount(abs($detailTotal)) }}
                 </td>
                 <td colspan="3"></td>
             </tr>

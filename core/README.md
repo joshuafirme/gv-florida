@@ -115,3 +115,9 @@ New online and kiosk booking payments charge `(fixed fee x ticket count) + (disc
 Unconfigured online recovery placeholders (`method_code = 0`) receive the per-ticket fee when a payment method is first selected. The existing payment record, transaction reference, and expiry deadline are retained, and payment attempts already submitted to Paynamics are resumed without recalculating their charge.
 
 There is no data backfill or repricing of existing payments. Old records have a null snapshot and retain their stored charge without an inferred per-ticket breakdown. Existing legacy cashier discount calculations remain unchanged; new payments retain their captured per-ticket fee policy when a cashier adds or removes a discount. Generic API deposits without a booking/ticket association are not treated as multi-ticket bookings.
+
+## Report Pagination and Printing
+
+Shift End and Daily reports load 50 transactions per page by default, with 25/50/100-row options. Summaries cover the full filtered period, not just the visible page. Shift End remains restricted to the signed-in cashier. Missing ledger entries are reconciled in 100-record batches; already-recorded entries are skipped.
+
+The existing Print buttons open a PDF directly for reports of up to 100 transactions. Larger reports open a print-batch selector. Every batch contains at most 100 transactions, includes its batch number and transaction range, and shows a batch subtotal separately from the full-period summary. All batches remain available regardless of report size; the previous Daily PDF transaction-count rejection is removed. Daily CSV export continues to stream all matching transactions in bounded database batches. No queue worker or additional migration is required.

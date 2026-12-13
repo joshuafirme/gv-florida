@@ -100,7 +100,17 @@ class ReportController extends Controller
         $admin = auth('admin')->user();
         [$dateFrom, $dateTo, $period] = $this->reportPeriodParameters($request);
         $date = $dateFrom;
-        $report = $this->shiftEndData($admin, $dateFrom, $dateTo);
+        $report = app(CashierDashboardService::class)->paginatedForPeriod(
+            $admin, $dateFrom, $dateTo,
+            $request->integer('per_page', CashierDashboardService::PAGE_SIZE),
+            $request->integer('page', 1)
+        );
+        $report['transactions']->appends([
+            'period' => $period,
+            'date_from' => $dateFrom->format('Y-m-d'),
+            'date_to' => $dateTo->format('Y-m-d'),
+            'per_page' => $report['transactions']->perPage(),
+        ]);
 
         return view('admin.reports.shift-end', compact(
             'pageTitle',
@@ -117,23 +127,9 @@ class ReportController extends Controller
         $admin = auth('admin')->user();
         [$dateFrom, $dateTo, $period] = $this->reportPeriodParameters($request);
         $date = $dateFrom;
-        $report = $this->shiftEndData($admin, $dateFrom, $dateTo);
-        $filename = $this->reportFilename('shift-end-report', $dateFrom, $dateTo);
+        $report = app(CashierDashboardService::class)->forPrintPeriod($admin, $dateFrom, $dateTo, $request->integer('batch', 1));
 
-        $pdf = Pdf::setOptions($this->reportPdfOptions())
-            ->loadView(
-                'admin.pdf.shift-end-report',
-                compact('admin', 'date', 'dateFrom', 'dateTo', 'period') + $report
-            )
-            ->setPaper('letter', 'landscape');
-
-        return response($pdf->output(), 200, [
-            'Content-Type' => 'application/pdf',
-            'Content-Disposition' => 'inline; filename="' . $filename . '"',
-            'Cache-Control' => 'no-cache, no-store, must-revalidate',
-            'Pragma' => 'no-cache',
-            'Expires' => '0',
-        ]);
+        return $this->renderReportPdf($request, $report, compact('admin', 'date', 'dateFrom', 'dateTo', 'period'), 'shift-end');
     }
 
     public function daily(Request $request, DailyReportService $dailyReportService)
@@ -163,24 +159,9 @@ class ReportController extends Controller
     {
         [$dateFrom, $dateTo, $period, $filters] = $this->dailyReportParameters($request);
         $date = $dateFrom;
-        $report = $dailyReportService->forPeriod($dateFrom, $dateTo, $filters);
-        if ($report['summary']['transaction_count'] > DailyReportService::PDF_TRANSACTION_LIMIT) {
-            return to_route('admin.report.daily', array_merge($filters, [
-                'period' => $period,
-                'date_from' => $dateFrom->format('Y-m-d'),
-                'date_to' => $dateTo->format('Y-m-d'),
-            ]))->withNotify([['error', 'This report exceeds the ' . DailyReportService::PDF_TRANSACTION_LIMIT
-                . '-transaction PDF limit. Download CSV for the full report, or select a shorter period for PDF.']]);
-        }
-        $filename = $this->reportFilename('daily-report', $dateFrom, $dateTo);
+        $report = $dailyReportService->forPeriod($dateFrom, $dateTo, $filters, $request->integer('batch', 1));
 
-        return Pdf::setOptions($this->reportPdfOptions())
-            ->loadView(
-                'admin.pdf.daily-report',
-                compact('date', 'dateFrom', 'dateTo', 'period', 'filters') + $report
-            )
-            ->setPaper('legal', 'landscape')
-            ->stream($filename);
+        return $this->renderReportPdf($request, $report, compact('date', 'dateFrom', 'dateTo', 'period', 'filters'), 'daily');
     }
 
     public function dailyCsv(Request $request, DailyReportService $dailyReportService)
@@ -240,6 +221,7 @@ class ReportController extends Controller
             'payment_method' => 'nullable|string|max:100',
             'per_page' => ['nullable', 'integer', Rule::in([25, 50, 100])],
             'page' => 'nullable|integer|min:1',
+            'batch' => 'nullable|integer|min:1',
         ]));
 
         [$dateFrom, $dateTo, $period] = $this->resolveReportPeriod($validated);
@@ -255,7 +237,11 @@ class ReportController extends Controller
 
     private function reportPeriodParameters(Request $request): array
     {
-        $validated = $request->validate($this->reportPeriodRules($request));
+        $validated = $request->validate(array_merge($this->reportPeriodRules($request), [
+            'per_page' => ['nullable', 'integer', Rule::in([25, 50, 100])],
+            'page' => 'nullable|integer|min:1',
+            'batch' => 'nullable|integer|min:1',
+        ]));
 
         return $this->resolveReportPeriod($validated);
     }
@@ -309,14 +295,54 @@ class ReportController extends Controller
         return [$dateFrom, $dateTo, $period];
     }
 
-    private function shiftEndData(Admin $admin, Carbon $dateFrom, Carbon $dateTo): array
+    private function renderReportPdf(Request $request, array $report, array $context, string $type)
     {
-        $report = app(CashierDashboardService::class)->forPeriod($admin, $dateFrom, $dateTo);
+        $total = $report['summary']['transaction_count'];
+        $batchSize = CashierDashboardService::PRINT_BATCH_SIZE;
+        $batchCount = max(1, (int) ceil($total / $batchSize));
+        $batch = max(1, $request->integer('batch', 1));
+        abort_if($batch > $batchCount, 404, 'This print batch does not exist.');
+        $route = $type === 'daily' ? 'admin.report.daily' : 'admin.report.shift.end';
+        $parameters = array_merge($context['filters'] ?? [], [
+            'period' => $context['period'],
+            'date_from' => $context['dateFrom']->format('Y-m-d'),
+            'date_to' => $context['dateTo']->format('Y-m-d'),
+        ]);
+        if ($batchCount > 1 && !$request->filled('batch')) {
+            return view('admin.reports.print-batches', $context + [
+                'pageTitle' => $type === 'daily' ? 'Print Daily Report' : 'Print Shift End Report',
+                'reportTitle' => $type === 'daily' ? 'Daily Collection Report' : 'Shift End Report',
+                'pdfRoute' => $route . '.pdf',
+                'backRoute' => $route,
+                'csvRoute' => $type === 'daily' ? $route . '.csv' : null,
+                'parameters' => $parameters,
+                'batchCount' => $batchCount,
+                'batchSize' => $batchSize,
+                'summary' => $report['summary'],
+                'active_filter_labels' => $report['active_filter_labels'] ?? [],
+            ]);
+        }
 
-        return [
-            'transactions' => $report['transactions'],
-            'summary' => $report['summary'],
+        // Materialize only the selected batch; Blade must never re-run a lazy full-period query.
+        $report['transactions'] = $report['transactions']->collect();
+        $report['printBatch'] = [
+            'number' => $batch, 'count' => $batchCount, 'total' => $total,
+            'first' => $total ? ($batch - 1) * $batchSize + 1 : 0,
+            'last' => min($batch * $batchSize, $total),
+            'amount' => (float) $report['transactions']->sum('amount'),
         ];
+        $filename = $this->reportFilename($type . '-report', $context['dateFrom'], $context['dateTo']);
+        if ($batchCount > 1) {
+            $filename = str_replace('.pdf', "-batch-{$batch}-of-{$batchCount}.pdf", $filename);
+        }
+
+        $response = Pdf::setOptions($this->reportPdfOptions())
+            ->loadView('admin.pdf.' . $type . '-report', $context + $report)
+            ->setPaper($type === 'daily' ? 'legal' : 'letter', 'landscape')
+            ->stream($filename);
+        $response->headers->set('Cache-Control', 'no-store');
+
+        return $response;
     }
 
     private function reportFilename(string $prefix, Carbon $dateFrom, Carbon $dateTo): string
@@ -334,7 +360,7 @@ class ReportController extends Controller
             'defaultFont' => 'DejaVu Sans',
             'dpi' => 96,
             'isHtml5ParserEnabled' => true,
-            'isRemoteEnabled' => true,
+            'isRemoteEnabled' => false,
         ];
     }
 

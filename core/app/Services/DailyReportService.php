@@ -12,7 +12,6 @@ use Illuminate\Support\LazyCollection;
 class DailyReportService
 {
     public const PAGE_SIZE = 50;
-    public const PDF_TRANSACTION_LIMIT = 2000;
 
     private const ACTIVITY_STATUSES = [
         'sold' => 'Sold',
@@ -43,9 +42,10 @@ class DailyReportService
     public function forPeriod(
         CarbonInterface $dateFrom,
         CarbonInterface $dateTo,
-        array $filters = []
+        array $filters = [],
+        ?int $printBatch = null
     ): array {
-        return $this->buildReport($dateFrom, $dateTo, $filters);
+        return $this->buildReport($dateFrom, $dateTo, $filters, printBatch: $printBatch);
     }
 
     public function paginatedForPeriod(
@@ -63,7 +63,8 @@ class DailyReportService
         CarbonInterface $dateTo,
         array $filters,
         ?int $perPage = null,
-        int $page = 1
+        int $page = 1,
+        ?int $printBatch = null
     ): array {
         $periodStart = BusinessTime::parse($dateFrom)->startOfDay();
         $periodEnd = BusinessTime::parse($dateTo)->endOfDay();
@@ -109,7 +110,14 @@ class DailyReportService
             $transactions = $query->paginate($perPage, ['cashier_transaction_events.*'], 'page', $page, $report['summary']['transaction_count']);
             $this->dashboardService->applyDynamicKmPosts($transactions->getCollection());
         } else {
-            $transactions = LazyCollection::make(function () use ($query) {
+            $transactions = LazyCollection::make(function () use ($query, $printBatch) {
+                if ($printBatch !== null) {
+                    yield from $this->dashboardService->applyDynamicKmPosts($query
+                        ->offset((max(1, $printBatch) - 1) * CashierDashboardService::PRINT_BATCH_SIZE)
+                        ->limit(CashierDashboardService::PRINT_BATCH_SIZE)->get());
+
+                    return;
+                }
                 foreach ($query->lazy(200)->chunk(200) as $batch) {
                     foreach ($this->dashboardService->applyDynamicKmPosts(collect($batch->all())) as $transaction) {
                         yield $transaction;

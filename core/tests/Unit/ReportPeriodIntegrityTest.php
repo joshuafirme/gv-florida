@@ -152,6 +152,9 @@ class ReportPeriodIntegrityTest extends TestCase
         $recorder->recordedDepositIds = [];
         $recorder->backfillAllForDate(Carbon::parse('2026-10-13'));
         $this->assertSame([], $recorder->recordedDepositIds);
+        DB::table('deposits')->where('id', 1)->update(['processed_by_admin_id' => 1]);
+        $recorder->backfillForPeriod((new Admin())->forceFill(['id' => 1]), Carbon::parse('2026-10-13'), Carbon::parse('2026-10-13'));
+        $this->assertSame([], $recorder->recordedDepositIds);
     }
 
     public function test_daily_backfill_skips_actions_and_validations_already_in_the_ledger(): void
@@ -177,6 +180,32 @@ class ReportPeriodIntegrityTest extends TestCase
         $recorder->recordedActionKeys = [];
         $recorder->backfillAllForDate(Carbon::parse('2026-10-13'));
         $this->assertSame([], $recorder->recordedActionKeys);
+        $recorder->backfillForPeriod((new Admin())->forceFill(['id' => 1]), Carbon::parse('2026-10-13'), Carbon::parse('2026-10-13'));
+        $this->assertSame([], $recorder->recordedActionKeys);
+    }
+
+    public function test_shift_backfill_is_batched_and_only_processes_the_selected_cashier(): void
+    {
+        foreach (range(1, 206) as $id) {
+            $this->insertDeposit($id, '2026-10-13 08:00:00', '2026-10-13 08:00:00');
+        }
+        DB::table('deposits')->update(['processed_by_admin_id' => 1]);
+        DB::table('deposits')->where('id', 206)->update(['processed_by_admin_id' => 2]);
+        DB::table('online_ticket_validations')->insert([
+            'id' => 1, 'validated_by_admin_id' => 2, 'discount_applied_by_admin_id' => 1,
+            'validated_at' => '2026-10-13 09:00:00', 'discount_authorized_at' => '2026-10-13 08:00:00',
+        ]);
+        DB::enableQueryLog();
+        $recorder = new CapturingCashierTransactionRecorder();
+        $recorder->backfillForPeriod((new Admin())->forceFill(['id' => 1]), Carbon::parse('2026-10-13'), Carbon::parse('2026-10-13'));
+        $queries = collect(DB::getQueryLog())->filter(fn ($query) => str_starts_with($query['query'], 'select * from "deposits"'));
+        DB::disableQueryLog();
+        $this->assertSame(range(1, 205), $recorder->recordedDepositIds);
+        $this->assertSame(['discount-override:1'], $recorder->recordedActionKeys);
+        $this->assertCount(3, $queries);
+        foreach ($queries as $query) {
+            $this->assertStringContainsString('limit 100', $query['query']);
+        }
     }
 
     public function test_daily_backfill_reads_payment_sources_in_batches(): void

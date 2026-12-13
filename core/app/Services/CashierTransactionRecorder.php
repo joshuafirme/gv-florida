@@ -506,44 +506,7 @@ class CashierTransactionRecorder
 
     public function backfillForPeriod(Admin $admin, Carbon $dateFrom, Carbon $dateTo): void
     {
-        $start = $dateFrom->copy()->startOfDay();
-        $end = $dateTo->copy()->endOfDay();
-
-        Deposit::successful()
-            ->where('processed_by_admin_id', $admin->id)
-            ->whereBetween('completed_at', [$start, $end])
-            ->with($this->depositRelations())
-            ->get()
-            ->each(fn ($deposit) => $this->safely(fn () => $this->recordSold($deposit)));
-
-        TicketRefund::where('processed_by_admin_id', $admin->id)
-            ->whereBetween('created_at', [$start, $end])
-            ->with($this->actionRelations())
-            ->get()
-            ->each(fn ($refund) => $this->safely(fn () => $this->recordRefund($refund)));
-
-        TicketCancellation::where('processed_by_admin_id', $admin->id)
-            ->whereBetween('created_at', [$start, $end])
-            ->with($this->actionRelations())
-            ->get()
-            ->each(fn ($cancellation) => $this->safely(fn () => $this->recordCancellation($cancellation)));
-
-        TicketVoid::where('processed_by_admin_id', $admin->id)
-            ->whereBetween('created_at', [$start, $end])
-            ->with($this->actionRelations())
-            ->get()
-            ->each(fn ($ticketVoid) => $this->safely(fn () => $this->recordVoid($ticketVoid)));
-
-        OnlineTicketValidation::where(function ($query) use ($admin) {
-            $query->where('validated_by_admin_id', $admin->id)
-                ->orWhere('discount_applied_by_admin_id', $admin->id);
-        })->where(function ($query) use ($start, $end) {
-            $query->whereBetween('validated_at', [$start, $end])
-                ->orWhereBetween('discount_authorized_at', [$start, $end]);
-        })->get()->each(function ($validation) {
-            $this->safely(fn () => $this->recordOnlineDiscountOverride($validation));
-            $this->safely(fn () => $this->recordOnlineValidation($validation));
-        });
+        $this->backfillPeriod($dateFrom, $dateTo, (int) $admin->id);
     }
 
     public function backfillAllForDate(Carbon $date): void
@@ -553,11 +516,17 @@ class CashierTransactionRecorder
 
     public function backfillAllForPeriod(Carbon $dateFrom, Carbon $dateTo): void
     {
+        $this->backfillPeriod($dateFrom, $dateTo);
+    }
+
+    private function backfillPeriod(Carbon $dateFrom, Carbon $dateTo, ?int $adminId = null): void
+    {
         $start = $dateFrom->copy()->startOfDay();
         $end = $dateTo->copy()->endOfDay();
 
-        // Reconcile missing ledger entries once, in bounded batches across all cashiers.
+        // Reconcile only missing ledger entries, optionally scoped to one cashier.
         Deposit::successful()
+            ->when($adminId !== null, fn ($query) => $query->where('processed_by_admin_id', $adminId))
             ->whereBetween('completed_at', [$start, $end])
             ->where(function ($payments) {
                 $payments->whereDoesntHave('bookedTicket.slipSeriesNumbers')
@@ -576,6 +545,7 @@ class CashierTransactionRecorder
             [TicketVoid::class, 'voided:', 'recordVoid'],
         ] as [$model, $prefix, $method]) {
             $query = $model::query()->whereNotNull('processed_by_admin_id')
+                ->when($adminId !== null, fn ($query) => $query->where('processed_by_admin_id', $adminId))
                 ->whereBetween('created_at', [$start, $end]);
             $this->missingEvent($query, $prefix)
                 ->with($this->actionRelations())->lazyById(100)
@@ -588,11 +558,13 @@ class CashierTransactionRecorder
             ['discount', 'validator:id,name,username', 'discountAppliedBy:id,name,username', 'discountAuthorizedBy:id,name,username']
         );
         $discounts = OnlineTicketValidation::query()->whereNotNull('discount_applied_by_admin_id')
+            ->when($adminId !== null, fn ($query) => $query->where('discount_applied_by_admin_id', $adminId))
             ->whereBetween('discount_authorized_at', [$start, $end]);
         $this->missingEvent($discounts, 'discount-override:')->with($relations)->lazyById(100)
             ->each(fn ($validation) => $this->safely(fn () => $this->recordOnlineDiscountOverride($validation)));
 
         $validations = OnlineTicketValidation::query()->whereNotNull('validated_by_admin_id')
+            ->when($adminId !== null, fn ($query) => $query->where('validated_by_admin_id', $adminId))
             ->whereBetween('validated_at', [$start, $end]);
         $this->missingEvent($validations, 'online-validation:')->with($relations)->lazyById(100)
             ->each(fn ($validation) => $this->safely(fn () => $this->recordOnlineValidation($validation)));
