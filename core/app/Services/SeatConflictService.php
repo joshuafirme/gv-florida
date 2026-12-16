@@ -11,6 +11,49 @@ use Illuminate\Support\Collection;
 
 class SeatConflictService
 {
+    public function unavailableSeatsForTrips(
+        Collection $trips,
+        Carbon|string $dateOfJourney,
+        int|string|null $pickup = null,
+        int|string|null $drop = null
+    ): array {
+        if ($trips->isEmpty()) {
+            return [];
+        }
+
+        $date = Carbon::parse($dateOfJourney)->format('Y-m-d');
+        $nextDate = Carbon::parse($date)->addDay()->format('Y-m-d');
+        $tripIds = $trips->pluck('id')->all();
+        (new \Illuminate\Database\Eloquent\Collection($trips->all()))->loadMissing('route');
+        $bookings = BookedTicket::query()->whereIn('trip_id', $tripIds)
+            ->where('date_of_journey', '>=', $date)->where('date_of_journey', '<', $nextDate)->holdingSeats()
+            ->get(['trip_id', 'pickup_point', 'dropping_point', 'seats'])->groupBy('trip_id');
+        $locks = AdminSeatLock::query()->active()->whereIn('trip_id', $tripIds)
+            ->where('date_of_journey', '>=', $date)->where('date_of_journey', '<', $nextDate)
+            ->get(['trip_id', 'seat_no'])->groupBy('trip_id');
+        $holds = TransferSeatHold::query()->active()->whereIn('trip_id', $tripIds)
+            ->where('date_of_journey', '>=', $date)->where('date_of_journey', '<', $nextDate)
+            ->get(['trip_id', 'pickup_point_id', 'dropping_point_id', 'seat_no'])->groupBy('trip_id');
+
+        // This snapshot is only for rendering one request; write-time checks still query live rows.
+        return $trips->mapWithKeys(function (Trip $trip) use ($pickup, $drop, $bookings, $locks, $holds) {
+            $bounds = $this->segmentBounds($trip, $pickup ?: $trip->start_from, $drop ?: $trip->end_to);
+            $seats = $bookings->get($trip->id, collect())->filter(function ($booking) use ($trip, $bounds) {
+                $bookedBounds = $this->segmentBounds($trip, $booking->pickup_point, $booking->dropping_point);
+
+                return $bounds && $bookedBounds && $this->segmentsOverlapBounds($bounds, $bookedBounds);
+            })->flatMap(fn ($booking) => $this->normalizeSeats($booking->seats))
+                ->merge($locks->get($trip->id, collect())->pluck('seat_no'));
+            $heldSeats = $holds->get($trip->id, collect())->filter(function ($hold) use ($trip, $bounds) {
+                $heldBounds = $this->segmentBounds($trip, $hold->pickup_point_id, $hold->dropping_point_id);
+
+                return !$bounds || ($heldBounds && $this->segmentsOverlapBounds($bounds, $heldBounds));
+            })->pluck('seat_no');
+
+            return [$trip->id => $this->normalizeSeats($seats->merge($heldSeats)->all())];
+        })->all();
+    }
+
     public function normalizeSeats(array|string|null $seats): array
     {
         if (is_string($seats)) {
@@ -144,10 +187,12 @@ class SeatConflictService
         Carbon|string $dateOfJourney,
         bool $lockForUpdate = false
     ): array {
+        $date = Carbon::parse($dateOfJourney)->startOfDay();
         $query = AdminSeatLock::query()
             ->active()
             ->where('trip_id', $trip->id)
-            ->whereDate('date_of_journey', Carbon::parse($dateOfJourney)->format('Y-m-d'));
+            ->where('date_of_journey', '>=', $date->format('Y-m-d'))
+            ->where('date_of_journey', '<', $date->copy()->addDay()->format('Y-m-d'));
 
         if ($lockForUpdate) {
             $query->lockForUpdate();
@@ -196,10 +241,12 @@ class SeatConflictService
         ?string $excludeToken = null,
         bool $lockForUpdate = false
     ): Collection {
+        $date = Carbon::parse($dateOfJourney)->startOfDay();
         $query = TransferSeatHold::query()
             ->active()
             ->where('trip_id', $trip->id)
-            ->whereDate('date_of_journey', Carbon::parse($dateOfJourney)->format('Y-m-d'));
+            ->where('date_of_journey', '>=', $date->format('Y-m-d'))
+            ->where('date_of_journey', '<', $date->copy()->addDay()->format('Y-m-d'));
 
         if ($excludeToken) {
             $query->where('token_hash', '!=', TransferSeatHoldService::tokenHash($excludeToken));
@@ -226,9 +273,11 @@ class SeatConflictService
             return collect();
         }
 
+        $date = Carbon::parse($dateOfJourney)->startOfDay();
         $query = BookedTicket::query()
             ->where('trip_id', $trip->id)
-            ->whereDate('date_of_journey', Carbon::parse($dateOfJourney)->format('Y-m-d'))
+            ->where('date_of_journey', '>=', $date->format('Y-m-d'))
+            ->where('date_of_journey', '<', $date->copy()->addDay()->format('Y-m-d'))
             ->holdingSeats();
 
         if ($excludeTicketId) {

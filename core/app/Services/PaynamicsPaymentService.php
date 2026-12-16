@@ -122,15 +122,16 @@ class PaynamicsPaymentService
 
         // Attempt identifiers take precedence over a mutable session or provider reference.
         if ($requestIds) {
-            $deposits = Deposit::where(function ($query) use ($requestIds) {
-                $query->whereIn('trx', $requestIds)->orWhereIn('paynamics_request_id', $requestIds)
-                    ->orWhereHas('paynamicsAttempts', fn ($attempts) => $attempts->whereIn('request_id', $requestIds));
-            })->limit(2)->get();
-            if ($deposits->count() > 1) {
+            // Separate indexed lookups avoid an OR/EXISTS scan of every deposit.
+            $depositIds = Deposit::whereIn('trx', $requestIds)->limit(2)->pluck('id')
+                ->merge(Deposit::whereIn('paynamics_request_id', $requestIds)->limit(2)->pluck('id'))
+                ->merge(PaynamicsPaymentAttempt::whereIn('request_id', $requestIds)->distinct()->limit(2)->pluck('deposit_id'))
+                ->unique()->values();
+            if ($depositIds->count() > 1) {
                 throw new RuntimeException('The payment identifiers refer to different bookings. Staff verification is required.');
             }
-            if ($deposits->isNotEmpty()) {
-                return $deposits->first();
+            if ($depositIds->isNotEmpty()) {
+                return Deposit::find($depositIds->first());
             }
         }
 

@@ -226,20 +226,8 @@ class SiteController extends Controller
         // 2. KIOSK FILTER
         // -------------------------------
         $tripIds = [];
-        if ($request->kiosk_id) {
-            $ksk_trips = Kiosk::where('id', $request->kiosk_id)->with([
-                'counter.trips' => function ($q) {
-                    $q->select('id', 'start_from');
-                }
-            ])->get();
-
-            foreach ($ksk_trips as $kiosk) {
-                if (isset($kiosk['counter']['trips'])) {
-                    foreach ($kiosk['counter']['trips'] as $trip) {
-                        $tripIds[] = $trip['id'];
-                    }
-                }
-            }
+        if ($kiosk) {
+            $tripIds = $kiosk->counter->trips()->pluck('id')->all();
         }
 
         // -------------------------------
@@ -251,26 +239,6 @@ class SiteController extends Controller
             $trips_query->whereIntegerInRaw('id', $tripIds);
         }
 
-        $originTripsQuery = $this->getOriginTripQuery(
-            $request->kiosk_id,
-            $request->date_of_journey
-        );
-        if ($request->kiosk_id) {
-            $originTripsQuery->whereIntegerInRaw('id', $tripIds);
-        }
-
-        if ($request->date_of_journey) {
-            $originTripsQuery->whereJsonDoesntContain(
-                'day_off',
-                Carbon::parse($request->date_of_journey)->format('w')
-            );
-        }
-        $counters = $this->availableOriginCounters($originTripsQuery);
-
-        if ($kiosk) {
-            $counters = collect([$kiosk->counter])->filter()->values();
-        }
-
         $pickup = $request->pickup ?: $request->counter_id;
         $destination = $request->destination ?: $request->selected_destination;
         $fleetTypeIds = $this->normalizedFilterIds($request->input('fleetType'));
@@ -278,6 +246,7 @@ class SiteController extends Controller
         if ($pickup) {
             $trips_query->where('start_from', (int) $pickup);
         }
+        $trips_query = $this->filterTrip($trips_query);
 
         // -------------------------------
         // 4. MAIN FILTER LOGIC
@@ -287,11 +256,13 @@ class SiteController extends Controller
             Session::flash('destination', $destination);
 
             // Fetch temp collection to resolve route logic
-            $tripsCollection = (clone $trips_query)->with('route')->get();
+            $tripsCollection = (clone $trips_query)->withoutEagerLoads()->reorder()
+                ->select(['id', 'vehicle_route_id', 'start_from', 'end_to'])
+                ->with('route:id,stoppages')->get();
             $tripIdsFiltered = [];
 
             foreach ($tripsCollection as $trip) {
-                $stoppages = array_values($trip->route->stoppages);
+                $stoppages = array_values($trip->route?->stoppages ?: []);
 
                 $startPoint = array_search($trip->start_from, $stoppages);
                 $endPoint = array_search($trip->end_to, $stoppages);
@@ -348,11 +319,6 @@ class SiteController extends Controller
             }
         }
 
-        // Apply remaining generic filters (e.g., date of journey)
-        if (method_exists($this, 'filterTrip')) {
-            $trips_query = $this->filterTrip($trips_query);
-        }
-
         if ($request->filled('province')) {
             app(TripProvinceFilterService::class)->apply(
                 $trips_query,
@@ -370,35 +336,22 @@ class SiteController extends Controller
             ->whereIn('fleet_type_id', $trips->getCollection()->pluck('fleet_type_id')->unique())
             ->get()
             ->keyBy(fn ($price) => $price->vehicle_route_id . ':' . $price->fleet_type_id);
-
-        // Prepare View Data
-        $fleetType = FleetType::active()->get();
-        $schedules = Schedule::all();
-        $routes = VehicleRoute::active()->get();
-        $provinces = Counter::active()
-            ->whereNotNull('location')
-            ->where('location', '!=', '')
-            ->distinct()
-            ->orderBy('location')
-            ->pluck('location');
+        $tripSeatAvailability = app(SeatConflictService::class)->unavailableSeatsForTrips(
+            $trips->getCollection(),
+            $request->date_of_journey ?: BusinessTime::today(),
+            $pickup,
+            $destination
+        );
+        $routeCounterIds = $trips->getCollection()
+            ->flatMap(fn ($trip) => $trip->route?->stoppages ?: [])->unique()->values();
+        $routeCounters = Counter::active()->whereIn('id', $routeCounterIds)->get()->keyBy('id');
+        $tripRouteSequences = $trips->getCollection()->mapWithKeys(fn ($trip) => [
+            $trip->id => collect($trip->route?->stoppages ?: [])
+                ->map(fn ($id) => $routeCounters->get($id))->filter()->values(),
+        ])->all();
         $selectedDestinationCounter = $destination
             ? Counter::active()->find($destination)
             : null;
-        $journeyDateStatuses = app(TripDateAvailabilityService::class)->statuses(
-            $request->kiosk_id ? (int) $request->kiosk_id : null,
-            $tripIds,
-            $pickup,
-            $destination,
-            getAllowedAdvanceBookingDays($request->kiosk_id),
-            $fleetTypeIds,
-            $request->province
-        );
-        $availableJourneyDates = array_keys(array_filter(
-            $journeyDateStatuses,
-            fn ($status) => $status === 'available'
-        ));
-
-        $layout = auth()->check() ? 'layouts.master' : 'layouts.frontend';
 
         if ($request->expectsJson()) {
             $query = $request->query();
@@ -415,7 +368,9 @@ class SiteController extends Controller
                 'html' => view('Template::partials.trip-list', compact(
                     'trips',
                     'emptyMessage',
-                    'ticketPrices'
+                    'ticketPrices',
+                    'tripSeatAvailability',
+                    'tripRouteSequences'
                 ))->render(),
                 'summary_html' => view('Template::partials.trip-results-summary', compact(
                     'trips',
@@ -426,6 +381,35 @@ class SiteController extends Controller
             ]);
         }
 
+        $originTripsQuery = $this->getOriginTripQuery($request->kiosk_id, $request->date_of_journey);
+        if ($request->kiosk_id) {
+            $originTripsQuery->whereIntegerInRaw('id', $tripIds);
+        }
+        if ($request->date_of_journey) {
+            $originTripsQuery->whereJsonDoesntContain('day_off', Carbon::parse($request->date_of_journey)->format('w'));
+        }
+        $counters = $kiosk
+            ? collect([$kiosk->counter])->filter()->values()
+            : $this->availableOriginCounters($originTripsQuery);
+        $fleetType = FleetType::active()->get();
+        $schedules = Schedule::all();
+        $routes = VehicleRoute::active()->get();
+        $provinces = Counter::active()->whereNotNull('location')->where('location', '!=', '')
+            ->distinct()->orderBy('location')->pluck('location');
+        $journeyDateStatuses = app(TripDateAvailabilityService::class)->statuses(
+            $request->kiosk_id ? (int) $request->kiosk_id : null,
+            $tripIds,
+            $pickup,
+            $destination,
+            getAllowedAdvanceBookingDays($request->kiosk_id),
+            $fleetTypeIds,
+            $request->province
+        );
+        $availableJourneyDates = array_keys(array_filter(
+            $journeyDateStatuses,
+            fn ($status) => $status === 'available'
+        ));
+        $layout = auth()->check() ? 'layouts.master' : 'layouts.frontend';
         $bookingNotices = app(PassengerReminderService::class)->activeContent();
         $kioskTerminal = $kiosk?->counter;
 
@@ -438,6 +422,8 @@ class SiteController extends Controller
             'schedules',
             'emptyMessage',
             'ticketPrices',
+            'tripSeatAvailability',
+            'tripRouteSequences',
             'provinces',
             'selectedDestinationCounter',
             'availableJourneyDates',
@@ -459,7 +445,6 @@ class SiteController extends Controller
             'startFrom',
             'endTo',
             'assignedVehicle.vehicle',
-            'bookedTickets'
         ])->where('id', $id)->firstOrFail();
 
         $journeyDate = $request->date_of_journey ?: BusinessTime::now()->format('m/d/Y');
@@ -492,7 +477,7 @@ class SiteController extends Controller
         $stoppages = Counter::routeStoppages($stoppageArr);
 
         // Define routeSequence for the JavaScript Fare Preview & Dropping Points Engine
-        $routeSequence = Counter::routeStoppages($stoppageArr);
+        $routeSequence = $stoppages;
 
         $seatLayout = app(SeatLayoutService::class)->layout($trip->fleetType, [
             'booked' => app(SeatConflictService::class)->unavailableSeats(
@@ -538,17 +523,19 @@ class SiteController extends Controller
         ], fn ($value) => $value !== null && $value !== '');
     }
 
-    public function bookedQuery($request)
+    public function bookedQuery($request, ?Trip $trip = null)
     {
         $dateOfJourney = $request->date ?: $request->date_of_journey;
+        $date = Carbon::parse($dateOfJourney)->startOfDay();
 
         $bookings = BookedTicket::where('trip_id', $request->trip_id)
-            ->whereDate('date_of_journey', Carbon::parse($dateOfJourney)->format('Y-m-d'))
+            ->where('date_of_journey', '>=', $date->format('Y-m-d'))
+            ->where('date_of_journey', '<', $date->copy()->addDay()->format('Y-m-d'))
             ->holdingSeats()
             // Select only the columns needed by the frontend to save memory
             ->get(['pickup_point', 'dropping_point', 'seats', 'gender', 'pnr_number']);
 
-        $trip = Trip::with('route')->find($request->trip_id);
+        $trip ??= Trip::with('route')->find($request->trip_id);
         if ($trip) {
             $seatConflicts = app(SeatConflictService::class);
             $lockedSeats = $seatConflicts->lockedSeats($trip, $dateOfJourney);
@@ -638,7 +625,7 @@ class SiteController extends Controller
         }
 
         // 4. Fetch Booked Tickets
-        $bookedTicket = $this->bookedQuery($request)->toArray();
+        $bookedTicket = $this->bookedQuery($request, $trip)->toArray();
 
         // 5. Fetch Ticket Price (Using Laravel's safe whereJsonContains with fallback)
         $sdArray = [(string) $request->source_id, (string) $request->destination_id];
@@ -953,7 +940,9 @@ class SiteController extends Controller
             'schedule',
             'startFrom',
             'endTo',
-            'prioritySeatAccesses' => fn ($access) => $access->whereDate('journey_date', $journeyDate),
+            'prioritySeatAccesses' => fn ($access) => $access
+                ->where('journey_date', '>=', $journeyDate)
+                ->where('journey_date', '<', Carbon::parse($journeyDate)->addDay()->format('Y-m-d')),
         ])
             ->withMin('schedule as earliest_start', 'start_from')
             ->forBookingChannel($request->kiosk_id, $request->date_of_journey)
@@ -963,12 +952,12 @@ class SiteController extends Controller
                     ? BusinessTime::parse($request->date_of_journey)
                     : BusinessTime::now();
                 if ($date->isToday()) {
-                    $q->whereRaw("
-                      STR_TO_DATE(CONCAT(?, ' ', start_from), '%Y-%m-%d %H:%i:%s') > ?
-                  ", [
-                        Carbon::parse($date)->format('Y-m-d'),
-                        $now->copy()->addMinutes($cutoffMinutes)->format('Y-m-d H:i:s')
-                    ]);
+                    $cutoff = $now->copy()->addMinutes($cutoffMinutes);
+                    if ($cutoff->toDateString() !== $date->toDateString()) {
+                        $q->whereRaw('1 = 0');
+                    } else {
+                        $q->where('start_from', '>', $cutoff->format('H:i:s'));
+                    }
                 }
             })
             ->orderBy('earliest_start')
@@ -1094,7 +1083,8 @@ class SiteController extends Controller
             $request->kiosk_id,
             $request->date_of_journey
         )
-            ->with('route')
+            ->select(['vehicle_route_id', 'start_from', 'end_to'])->distinct()
+            ->with('route:id,stoppages')
             ->where('start_from', (int) $counter_id);
 
         if ($request->date_of_journey) {

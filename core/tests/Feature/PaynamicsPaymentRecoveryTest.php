@@ -648,6 +648,55 @@ class PaynamicsPaymentRecoveryTest extends TestCase
         $this->assertSame($manifest, $deposit->bookedTicket->fresh()->passenger_manifest);
     }
 
+    public function test_identifier_resolution_uses_point_lookups_and_deduplicates_attempts(): void
+    {
+        $deposit = $this->payment();
+        $service = app(PaynamicsPaymentService::class);
+        $first = $service->begin($deposit);
+        $service->record($deposit, $first->request_id, (object) ['response_code' => 'GR003']);
+        $retry = $service->begin($deposit, true);
+        DB::enableQueryLog();
+        DB::flushQueryLog();
+        try {
+            $resolved = $service->resolve([$deposit->trx, $first->request_id, $retry->request_id]);
+            $queries = DB::getQueryLog();
+        } finally {
+            DB::disableQueryLog();
+        }
+
+        $this->assertSame($deposit->id, $resolved->id);
+        $this->assertCount(4, $queries);
+        $this->assertStringNotContainsString('exists', implode(' ', array_column($queries, 'query')));
+        $this->assertStringNotContainsString(' or ', implode(' ', array_column($queries, 'query')));
+        $this->assertNull($service->resolve(['UNKNOWN-REQUEST']));
+        Http::assertNothingSent();
+    }
+
+    public function test_identifier_resolution_rejects_ambiguity_between_legacy_and_retry_records(): void
+    {
+        $first = $this->payment();
+        $second = $this->payment();
+        $second->forceFill(['trx' => 'SECOND-REQUEST'])->save();
+        $service = app(PaynamicsPaymentService::class);
+        $firstAttempt = $service->begin($first);
+        $service->record($first, $firstAttempt->request_id, (object) ['response_code' => 'GR003']);
+        $retry = $service->begin($first, true);
+        $otherAttempt = $service->begin($second);
+
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('different bookings');
+        $service->resolve([$first->trx, $retry->request_id, $otherAttempt->request_id]);
+    }
+
+    public function test_legacy_payment_reference_fallback_is_preserved(): void
+    {
+        $deposit = $this->payment();
+        $deposit->forceFill(['pay_reference' => 'LEGACY-PROVIDER-REF'])->save();
+
+        $this->assertSame($deposit->id, app(PaynamicsPaymentService::class)->resolve([], 'LEGACY-PROVIDER-REF')->id);
+        $this->assertNull(app(PaynamicsPaymentService::class)->resolve([], 'UNKNOWN-PROVIDER-REF'));
+    }
+
     private function manualReconcile(Deposit $deposit, bool $permitted = true)
     {
         $admin = Mockery::mock(Admin::class)->makePartial();

@@ -14,7 +14,7 @@
             $requestedPickupId = (string) (request('pickup') ?: request('counter_id') ?: $trip->start_from);
             $requestedDestinationId = (string) (request('destination') ?: request('selected_destination') ?: '');
             $requestedDropId = $requestedDestinationId ?: (string) $trip->end_to;
-            $unavailableSeatIds = app(App\Services\SeatConflictService::class)->unavailableSeats(
+            $unavailableSeatIds = $tripSeatAvailability[$trip->id] ?? app(App\Services\SeatConflictService::class)->unavailableSeats(
                 $trip,
                 $date_of_journey,
                 $requestedPickupId,
@@ -34,7 +34,7 @@
             );
 
             $stoppageArr = $trip->route->stoppages ?? [];
-            $routeSequence = App\Models\Counter::routeStoppages($stoppageArr);
+            $routeSequence = $tripRouteSequences[$trip->id] ?? App\Models\Counter::routeStoppages($stoppageArr);
             $isFullyBooked = $available_seats_ctr < 1;
             $displayDrop = $requestedDestinationId
                 ? $routeSequence->first(fn($counter) => (string) $counter->id === $requestedDestinationId)
