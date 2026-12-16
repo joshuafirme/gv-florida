@@ -92,17 +92,20 @@ class Trip extends Model
         $defaultColumn = $kioskId ? 'kiosk_booking_enabled' : 'online_booking_enabled';
 
         $date = Carbon::parse($journeyDate ?: today())->format('Y-m-d');
+        $nextDate = Carbon::parse($date)->addDay()->format('Y-m-d');
 
-        return $query->where(function ($availabilityQuery) use ($channel, $defaultColumn, $date) {
-            $availabilityQuery->whereHas('channelAvailabilities', function ($override) use ($channel, $date) {
+        return $query->where(function ($availabilityQuery) use ($channel, $defaultColumn, $date, $nextDate) {
+            $availabilityQuery->whereHas('channelAvailabilities', function ($override) use ($channel, $date, $nextDate) {
                 $override->where('channel', $channel)
-                    ->whereDate('journey_date', $date)
+                    ->where('journey_date', '>=', $date)
+                    ->where('journey_date', '<', $nextDate)
                     ->where('is_enabled', true);
-            })->orWhere(function ($defaultQuery) use ($channel, $defaultColumn, $date) {
+            })->orWhere(function ($defaultQuery) use ($channel, $defaultColumn, $date, $nextDate) {
                 $defaultQuery->where($defaultColumn, true)
-                    ->whereDoesntHave('channelAvailabilities', function ($override) use ($channel, $date) {
+                    ->whereDoesntHave('channelAvailabilities', function ($override) use ($channel, $date, $nextDate) {
                         $override->where('channel', $channel)
-                            ->whereDate('journey_date', $date);
+                            ->where('journey_date', '>=', $date)
+                            ->where('journey_date', '<', $nextDate);
                     });
             });
         });
@@ -122,7 +125,8 @@ class Trip extends Model
         $date = Carbon::parse($journeyDate)->format('Y-m-d');
         $override = $this->channelAvailabilities()
             ->where('channel', $channel)
-            ->whereDate('journey_date', $date)
+            ->where('journey_date', '>=', $date)
+            ->where('journey_date', '<', Carbon::parse($date)->addDay()->format('Y-m-d'))
             ->first();
 
         return $override ? (bool) $override->is_enabled : $default;

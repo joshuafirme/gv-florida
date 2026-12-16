@@ -26,8 +26,10 @@ class TripProvinceFilterService
         }
 
         $tripIds = (clone $query)
+            ->withoutEagerLoads()->reorder()
+            ->select(['id', 'vehicle_route_id', 'start_from', 'end_to'])
             ->with('route:id,stoppages')
-            ->get(['id', 'vehicle_route_id', 'start_from', 'end_to'])
+            ->get()
             ->filter(fn (Trip $trip) => $this->hasDroppingPoint($trip, $counterIds, $pickup))
             ->pluck('id')
             ->all();

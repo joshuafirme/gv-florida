@@ -115,3 +115,28 @@ New online and kiosk booking payments charge `(fixed fee x ticket count) + (disc
 Unconfigured online recovery placeholders (`method_code = 0`) receive the per-ticket fee when a payment method is first selected. The existing payment record, transaction reference, and expiry deadline are retained, and payment attempts already submitted to Paynamics are resumed without recalculating their charge.
 
 There is no data backfill or repricing of existing payments. Old records have a null snapshot and retain their stored charge without an inferred per-ticket breakdown. Existing legacy cashier discount calculations remain unchanged; new payments retain their captured per-ticket fee policy when a cashier adds or removes a discount. Generic API deposits without a booking/ticket association are not treated as multi-ticket bookings.
+
+## Booking Query Performance
+
+The trip list batches booked seats, administrator locks, and active transfer holds for the current page and selected travel date. Availability uses three queries regardless of the number of trip cards; route counters are loaded once per page. These are request-local display snapshots, not a cache used to approve bookings. Seat validation and payment processing still check live records and retain their locking safeguards.
+
+Trip-list JSON refreshes do not rebuild the advance-booking calendar or reload unused filter lists. Initial full-page requests still populate the calendar. Route/province matching loads only trip identifiers and route segments; dropping-point discovery deduplicates equivalent trip routes. Seat selection no longer eager-loads a trip's historical bookings. Response fields, pagination totals, booking-channel restrictions, fares, and payment verification rules are unchanged.
+
+Paynamics callbacks resolve legacy, active, and retry Request IDs using separate indexed lookups instead of an OR/EXISTS scan. All matching identifiers are checked for conflicting booking associations before resolution. Provider verification, amount/currency checks, reconciliation rules, and idempotency remain required.
+
+Back up the database, confirm earlier payment-attempt migrations are installed, and apply the additive indexes during a low-traffic deployment:
+
+```sh
+php artisan migrate --path=database/migrations/2026_12_16_000001_optimize_booking_hot_path_indexes.php --force
+php artisan view:clear
+```
+
+The migration adds lookup indexes for user booking history, trip origins, fare configurations, fare segments, frontend content, and legacy provider references. Existing covering indexes are retained without duplication. MySQL uses online DDL (`ALGORITHM=INPLACE, LOCK=NONE`) with a 15-second metadata lock wait; an unsupported online operation or lock timeout fails the migration rather than falling back to a blocking table rebuild. Resolve the contention and retry; index creation still consumes server I/O. No booking/payment data is rewritten. Rollback removes only this migration's named indexes.
+
+Regression checks (SQLite fixtures and mocked provider responses; no live charges):
+
+```sh
+php vendor/bin/phpunit tests/Unit/SeatAvailabilityBatchTest.php tests/Unit/BookingHotPathIndexesTest.php tests/Feature/TripSearchPerformanceTest.php tests/Feature/PaynamicsPaymentRecoveryTest.php
+```
+
+Compare production query plans, request percentiles, memory, and PHP-FPM slow logs before and after rollout using the same search/date filters. Local query-count checks are not a production latency benchmark. Payment callbacks still contact Paynamics, voucher downloads render PDFs, and expiry cleanup processes due payments with transactional rechecks and notifications; database changes alone cannot eliminate upstream/network, rendering, or broadcasting delays. Do not benchmark production by submitting payments or replaying success callbacks.
