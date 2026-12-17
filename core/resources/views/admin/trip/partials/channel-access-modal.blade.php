@@ -325,6 +325,13 @@
             color: #bd1e69;
         }
 
+        .channel-state-options input:disabled + span {
+            background: #f0f1f3;
+            border-color: #d9dce2;
+            color: #6b7280;
+            cursor: not-allowed;
+        }
+
         .channel-date-panel {
             max-width: 360px;
         }
@@ -714,6 +721,7 @@
             let authorizeUrl = '';
             let tripId = null;
             let rules = [];
+            let channelDefaults = { online: true, kiosk: true };
             let multipleDates = [];
             let calendarMonth = new Date(`${today}T00:00:00`);
             let authorizationTimer = null;
@@ -724,6 +732,8 @@
             function resetForm() {
                 const form = document.getElementById('channelAccessForm');
                 form.reset();
+                channelDefaults = { online: true, kiosk: true };
+                $('input[name="online_state"], input[name="kiosk_state"]').prop('disabled', false);
                 $('#channelSingleDate, #channelMultipleDate, #channelDateFrom').attr('min', today).val(today);
                 $('#channelDateTo').attr('min', today).val('');
                 $('#channelAuthorizationCode').attr('type', 'password').val('');
@@ -802,10 +812,12 @@
                         rules = response.rules || [];
                         const departure = response.trip.departure ? ` - ${response.trip.departure}` : '';
                         $('#channelAccessTripSummary').text(`${response.trip.title}${departure}`);
+                        channelDefaults = response.trip.defaults || {};
                         Object.entries(response.trip.defaults || {}).forEach(([channel, enabled]) => {
                             $(`[data-channel-default="${channel}"]`).text(
-                                `Default: ${enabled ? 'Available' : 'Blocked'} (from Add/Edit Trip)`
+                                enabled ? 'Enabled in Edit Trip' : 'Disabled in Edit Trip'
                             );
+                            $(`input[name="${channel}_state"][value="enabled"]`).prop('disabled', !enabled);
                         });
                         calendarMonth = rules.length
                             ? new Date(`${rules[0].date}T00:00:00`)
@@ -829,7 +841,9 @@
                     list.html('<div class="channel-access-empty">No active dated channel settings.</div>');
                 } else {
                     rules.forEach(rule => {
-                        const meta = [rule.reason, rule.authorized_by ? `Authorized by ${rule.authorized_by}` : null]
+                        const effectiveRule = effectiveChannelRule(rule);
+                        const meta = [channelDefaults[rule.channel] === false ? 'Disabled in Edit Trip' : null,
+                            rule.reason, rule.authorized_by ? `Authorized by ${rule.authorized_by}` : null]
                             .filter(Boolean)
                             .join(' - ');
                         list.append(`
@@ -839,7 +853,7 @@
                                     <strong>${escapeHtml(rule.date_label)}</strong>
                                     <small>${escapeHtml(meta || 'Dated channel override')}</small>
                                 </div>
-                                <span class="channel-access-rule__state ${rule.is_enabled ? 'is-enabled' : 'is-blocked'}">${rule.state}</span>
+                                <span class="channel-access-rule__state ${effectiveRule.is_enabled ? 'is-enabled' : 'is-blocked'}">${effectiveRule.state}</span>
                                 <button type="button" class="channel-access-rule__delete"
                                     data-delete-url="${escapeHtml(rule.delete_url)}"
                                     title="Remove dated override" aria-label="Remove dated override">
@@ -898,7 +912,19 @@
                     });
                 }
 
-                return Array.from(dateRules.values());
+                ['online', 'kiosk'].forEach(channel => {
+                    if (channelDefaults[channel] === false) {
+                        dateRules.set(channel, { ...dateRules.get(channel), channel, is_enabled: false, state: 'Blocked' });
+                    }
+                });
+
+                return Array.from(dateRules.values()).map(effectiveChannelRule);
+            }
+
+            function effectiveChannelRule(rule) {
+                return channelDefaults[rule.channel] === false
+                    ? { ...rule, is_enabled: false, state: 'Blocked' }
+                    : rule;
             }
 
             function isSelectedDate(date) {

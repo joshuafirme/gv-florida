@@ -93,19 +93,12 @@ class Trip extends Model
 
         $date = Carbon::parse($journeyDate ?: today())->format('Y-m-d');
 
-        return $query->where(function ($availabilityQuery) use ($channel, $defaultColumn, $date) {
-            $availabilityQuery->whereHas('channelAvailabilities', function ($override) use ($channel, $date) {
+        return $query->where($defaultColumn, true)
+            ->whereDoesntHave('channelAvailabilities', function ($override) use ($channel, $date) {
                 $override->where('channel', $channel)
                     ->whereDate('journey_date', $date)
-                    ->where('is_enabled', true);
-            })->orWhere(function ($defaultQuery) use ($channel, $defaultColumn, $date) {
-                $defaultQuery->where($defaultColumn, true)
-                    ->whereDoesntHave('channelAvailabilities', function ($override) use ($channel, $date) {
-                        $override->where('channel', $channel)
-                            ->whereDate('journey_date', $date);
-                    });
+                    ->where('is_enabled', false);
             });
-        });
     }
 
     public function bookingEnabledFor($kioskId = null, $journeyDate = null): bool
@@ -114,16 +107,22 @@ class Trip extends Model
             ? (bool) $this->kiosk_booking_enabled
             : (bool) $this->online_booking_enabled;
 
-        if (!$journeyDate || !$this->exists) {
+        // Edit Trip is the master switch; dated access cannot reopen a disabled channel.
+        if (!$default || !$journeyDate || !$this->exists) {
             return $default;
         }
 
         $channel = $kioskId ? TripChannelAvailability::KIOSK : TripChannelAvailability::ONLINE;
         $date = Carbon::parse($journeyDate)->format('Y-m-d');
-        $override = $this->channelAvailabilities()
-            ->where('channel', $channel)
-            ->whereDate('journey_date', $date)
-            ->first();
+        $override = $this->relationLoaded('channelAvailabilities')
+            ? $this->channelAvailabilities->first(
+                fn (TripChannelAvailability $availability) => $availability->channel === $channel
+                    && $availability->journey_date?->format('Y-m-d') === $date
+            )
+            : $this->channelAvailabilities()
+                ->where('channel', $channel)
+                ->whereDate('journey_date', $date)
+                ->first();
 
         return $override ? (bool) $override->is_enabled : $default;
     }

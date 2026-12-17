@@ -115,3 +115,15 @@ New online and kiosk booking payments charge `(fixed fee x ticket count) + (disc
 Unconfigured online recovery placeholders (`method_code = 0`) receive the per-ticket fee when a payment method is first selected. The existing payment record, transaction reference, and expiry deadline are retained, and payment attempts already submitted to Paynamics are resumed without recalculating their charge.
 
 There is no data backfill or repricing of existing payments. Old records have a null snapshot and retain their stored charge without an inferred per-ticket breakdown. Existing legacy cashier discount calculations remain unchanged; new payments retain their captured per-ticket fee policy when a cashier adds or removes a discount. Generic API deposits without a booking/ticket association are not treated as multi-ticket bookings.
+
+## Trip Booking Channel Priority
+
+The Online Booking and Kiosk Booking switches in Add/Edit Trip are master controls. A disabled master channel cannot be reopened by a dated Available rule in Channel Access. For an enabled master channel, dated Blocked rules still close the channel for their selected dates; dated Available rules and dates without rules remain open, subject to normal trip, schedule, seat, and booking-window restrictions. The two channels operate independently.
+
+Disabling or re-enabling a master switch does not delete or rewrite dated settings or their authorization history. Re-enabling the switch restores the saved dated rules. No migration or data backfill is required.
+
+This policy applies to trip discovery, dropping points, calendar availability, seat selection, and server-side booking validation (including the locked booking recheck). A stale passenger page cannot bypass a channel disabled in Edit Trip. The Channel Access response keeps its existing shape: `trip.defaults` contains the master switches and `rules` contains the saved dated settings. The admin modal displays effective blocked states and disables its Available option when the corresponding master switch is off. Closed-channel seat validation continues to return HTTP 422 with `available: false` and the existing closed-channel message.
+
+```sh
+php vendor/bin/phpunit tests/Unit/TripBookingChannelTest.php tests/Unit/TripChannelAvailabilityTest.php tests/Unit/TripChannelAccessServiceTest.php tests/Unit/TripDateAvailabilityServiceTest.php
+```
