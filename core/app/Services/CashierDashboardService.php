@@ -7,9 +7,13 @@ use App\Models\CashierTransactionEvent;
 use App\Support\BusinessTime;
 use Carbon\CarbonInterface;
 use Illuminate\Support\Collection;
+use Illuminate\Support\LazyCollection;
 
 class CashierDashboardService
 {
+    public const PAGE_SIZE = 50;
+    public const PRINT_BATCH_SIZE = 100;
+
     private const STATUS_LABELS = [
         'sold' => 'Sold',
         'rebooked' => 'Rebooked',
@@ -110,6 +114,56 @@ class CashierDashboardService
             'status_metrics' => $this->statusMetrics($transactions, $latestTransactions),
             'latest_transactions' => $latestTransactions->take(5),
         ];
+    }
+
+    public function paginatedForPeriod(
+        Admin $admin,
+        CarbonInterface $dateFrom,
+        CarbonInterface $dateTo,
+        int $perPage = self::PAGE_SIZE,
+        int $page = 1
+    ): array {
+        return $this->reportForPeriod($admin, $dateFrom, $dateTo, max(1, min($perPage, 100)), max(1, $page));
+    }
+
+    public function forPrintPeriod(Admin $admin, CarbonInterface $dateFrom, CarbonInterface $dateTo, int $batch = 1): array
+    {
+        return $this->reportForPeriod($admin, $dateFrom, $dateTo, printBatch: max(1, $batch));
+    }
+
+    private function reportForPeriod(
+        Admin $admin,
+        CarbonInterface $dateFrom,
+        CarbonInterface $dateTo,
+        ?int $perPage = null,
+        int $page = 1,
+        ?int $printBatch = null
+    ): array {
+        $start = BusinessTime::parse($dateFrom)->startOfDay();
+        $end = BusinessTime::parse($dateTo)->endOfDay();
+        $this->transactionRecorder->backfillForPeriod($admin, $start, $end);
+        $query = CashierTransactionEvent::query()->bookingTransactions()
+            ->where('admin_id', $admin->id)->reportableForPeriod($start, $end);
+        $aggregates = (clone $query)->select('status')
+            ->selectRaw('COUNT(*) AS event_count, SUM(amount) AS amount, SUM(discount_amount) AS discount_amount,
+                SUM(surcharge_amount) AS surcharge_amount,
+                SUM(CASE WHEN amount > 0 THEN amount ELSE 0 END) AS positive_amount,
+                SUM(CASE WHEN amount < 0 THEN amount ELSE 0 END) AS negative_amount')
+            ->groupBy('status')->toBase()->get();
+        $summary = $this->summarizeAggregates($aggregates);
+        $query->with(['bookedTicket.trip.route', 'bookedTicket.drop'])->orderBy('processed_at')->orderBy('id');
+        if ($perPage !== null) {
+            $transactions = $query->paginate($perPage, ['*'], 'page', $page, $summary['transaction_count']);
+            $this->applyDynamicKmPosts($transactions->getCollection());
+        } else {
+            $transactions = LazyCollection::make(function () use ($query, $printBatch) {
+                yield from $this->applyDynamicKmPosts($query
+                    ->offset(($printBatch - 1) * self::PRINT_BATCH_SIZE)
+                    ->limit(self::PRINT_BATCH_SIZE)->get());
+            });
+        }
+
+        return compact('transactions', 'summary');
     }
 
     public function summarize(Collection $transactions): array

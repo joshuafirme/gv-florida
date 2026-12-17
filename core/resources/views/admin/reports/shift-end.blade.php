@@ -152,12 +152,16 @@
                     </tbody>
                     <tfoot>
                         <tr>
-                            <td colspan="8"><strong>Total &middot; {{ $transactions->count() }} transactions</strong></td>
+                            <td colspan="8"><strong>Period Total &middot; {{ $summary['transaction_count'] }} transactions</strong></td>
                             <td class="text-end"><strong>{{ $summary['net_collection'] < 0 ? '-' : '' }}{{ showAmount(abs($summary['net_collection'])) }}</strong></td>
                             <td colspan="3"></td>
                         </tr>
                     </tfoot>
                 </table>
+            </div>
+            <div class="shift-report-pagination">
+                <span>{{ $transactions->firstItem() ?? 0 }}-{{ $transactions->lastItem() ?? 0 }} of {{ $transactions->total() }} transactions</span>
+                {{ paginateLinks($transactions) }}
             </div>
         </section>
 
@@ -190,6 +194,14 @@
                     value="{{ $dateTo->format('Y-m-d') }}" min="{{ $dateFrom->format('Y-m-d') }}"
                     max="{{ now()->format('Y-m-d') }}" required>
             </label>
+            <label class="shift-report-controls__field" for="shiftReportPageSize">
+                <span>Rows</span>
+                <select id="shiftReportPageSize" name="per_page">
+                    @foreach ([25, 50, 100] as $pageSize)
+                        <option value="{{ $pageSize }}" @selected($transactions->perPage() === $pageSize)>{{ $pageSize }}</option>
+                    @endforeach
+                </select>
+            </label>
             <button type="submit" class="btn btn--primary">
                 <i class="las la-filter"></i> Apply
             </button>
@@ -207,6 +219,9 @@
 
 @push('style')
     <style>
+        .shift-report-pagination { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; margin-top: 14px; }
+        .shift-report-pagination > span { color: #606975; font-size: 12px; }
+        @media print { .shift-report-pagination { display: none; } }
         .shift-report-controls {
             display: flex;
             align-items: center;
