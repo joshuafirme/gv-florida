@@ -198,6 +198,54 @@ class TripSearchPerformanceTest extends TestCase
         $this->assertStringContainsString('select distinct', $queries[0]['query']);
     }
 
+    public function test_opt_in_date_guide_refresh_uses_the_selected_destination_not_other_trips_or_the_current_page(): void
+    {
+        DB::table('counters')->insert(['id' => 4, 'name' => 'Other Destination', 'location' => 'OTHER']);
+        DB::table('vehicle_routes')->insert(['id' => 2, 'name' => 'Other Route', 'stoppages' => '["1","4"]']);
+        DB::table('trips')->where('id', 30)->update(['vehicle_route_id' => 2, 'end_to' => 4]);
+        foreach (range(1, 29) as $tripId) {
+            DB::table('booked_tickets')->insert([
+                'trip_id' => $tripId, 'date_of_journey' => '2026-12-17', 'pickup_point' => 1, 'dropping_point' => 3,
+                'seats' => '["1-1","1-2","1-3","1-4","1-5","1-6"]', 'status' => Status::BOOKED_APPROVED,
+            ]);
+        }
+        foreach ([2 => 'fully_booked', 4 => 'available'] as $destination => $expected) {
+            $request = $this->request('/tickets', [
+                'pickup' => 1, 'destination' => $destination, 'date_of_journey' => '12/17/2026',
+                'include_date_guide' => 1,
+            ]);
+            $payload = app(SiteController::class)->ticket($request)->getData(true);
+            $this->assertSame($expected, $payload['date_statuses']['2026-12-17']);
+            $this->assertStringNotContainsString('include_date_guide', $payload['url']);
+            $this->assertStringContainsString('destination='.$destination, $payload['url']);
+            $this->assertSame(31, count($payload['date_statuses']));
+        }
+        DB::table('booked_tickets')->where('trip_id', 29)->update(['status' => Status::BOOKED_EXPIRED]);
+        $request = $this->request('/tickets', [
+            'pickup' => 1, 'destination' => 2, 'date_of_journey' => '12/17/2026', 'page' => 1,
+            'include_date_guide' => 1,
+        ]);
+        $payload = app(SiteController::class)->ticket($request)->getData(true);
+        $this->assertSame('available', $payload['date_statuses']['2026-12-17']);
+        $this->assertSame(2, substr_count($payload['html'], 'js-trip-card'));
+        $this->assertStringNotContainsString('data-trip-id="29"', $payload['html']);
+        $this->assertStringContainsString('29 departures', $payload['summary_html']);
+    }
+
+    public function test_destination_only_search_excludes_trips_ending_before_the_selected_stop(): void
+    {
+        DB::table('trips')->where('id', '<', 30)->update(['end_to' => 2]);
+        $request = $this->request('/tickets', [
+            'destination' => 3, 'date_of_journey' => '12/17/2026', 'include_date_guide' => 1,
+        ]);
+        $payload = app(SiteController::class)->ticket($request)->getData(true);
+
+        $this->assertStringContainsString('1 departure', $payload['summary_html']);
+        $this->assertSame(1, substr_count($payload['html'], 'js-trip-card'));
+        $this->assertStringContainsString('data-trip-id="30"', $payload['html']);
+        $this->assertSame('available', $payload['date_statuses']['2026-12-17']);
+    }
+
     public function test_initial_page_still_receives_calendar_filters_and_batched_card_data(): void
     {
         $this->mock(TripDateAvailabilityService::class)->shouldReceive('statuses')->once()->andReturn([

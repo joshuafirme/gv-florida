@@ -5,6 +5,7 @@ namespace App\Services;
 use App\Constants\Status;
 use App\Models\AdminSeatLock;
 use App\Models\BookedTicket;
+use App\Models\TransferSeatHold;
 use App\Models\Trip;
 use App\Support\BusinessTime;
 use Carbon\Carbon;
@@ -32,19 +33,24 @@ class TripDateAvailabilityService
         int|string|null $destination,
         int $allowedDays,
         array $fleetTypeIds = [],
-        ?string $province = null
+        ?string $province = null,
+        array $routeIds = [],
+        array $scheduleIds = []
     ): array {
         $today = BusinessTime::today();
         $lastDate = $today->copy()->addDays($allowedDays);
+        $afterLastDate = $lastDate->copy()->addDay()->format('Y-m-d');
         $query = Trip::query()
             ->with([
                 'route',
                 'schedule',
                 'fleetType',
                 'channelAvailabilities' => fn ($availability) => $availability
-                    ->whereBetween('journey_date', [$today->format('Y-m-d'), $lastDate->format('Y-m-d')]),
+                    ->where('journey_date', '>=', $today->format('Y-m-d'))
+                    ->where('journey_date', '<', $afterLastDate),
                 'prioritySeatAccesses' => fn ($access) => $access
-                    ->whereBetween('journey_date', [$today->format('Y-m-d'), $lastDate->format('Y-m-d')]),
+                    ->where('journey_date', '>=', $today->format('Y-m-d'))
+                    ->where('journey_date', '<', $afterLastDate),
             ])
             ->whereHas('schedule');
 
@@ -57,6 +63,12 @@ class TripDateAvailabilityService
         if ($fleetTypeIds) {
             $query->whereIn('fleet_type_id', $fleetTypeIds);
         }
+        if ($routeIds) {
+            $query->whereIn('vehicle_route_id', $routeIds);
+        }
+        if ($scheduleIds) {
+            $query->whereIn('schedule_id', $scheduleIds);
+        }
         if ($province) {
             $this->tripProvinceFilterService->apply($query, $province, $pickup);
         }
@@ -64,7 +76,7 @@ class TripDateAvailabilityService
         $trips = $query->get()
             ->filter(fn (Trip $trip) => $this->tripMatchesJourney($trip, $pickup, $destination))
             ->values();
-        [$bookings, $seatLocks] = $this->seatOccupancy($trips, $today, $lastDate);
+        [$bookings, $seatLocks, $transferHolds] = $this->seatOccupancy($trips, $today, $lastDate);
         $cutoffMinutes = getBookingCutoffMinutes($kioskId);
 
         return collect(range(0, $allowedDays))
@@ -73,6 +85,7 @@ class TripDateAvailabilityService
                 $trips,
                 $bookings,
                 $seatLocks,
+                $transferHolds,
                 $kioskId,
                 $pickup,
                 $destination,
@@ -98,6 +111,7 @@ class TripDateAvailabilityService
                     $dateKey,
                     $bookings,
                     $seatLocks,
+                    $transferHolds,
                     $kioskId,
                     $pickup,
                     $destination
@@ -114,6 +128,15 @@ class TripDateAvailabilityService
                         ))
                         ->flatMap(fn (BookedTicket $booking) => $this->seatConflictService->normalizeSeats($booking->seats))
                         ->merge($seatLocks->get($occupancyKey, collect())->pluck('seat_no'))
+                        ->merge($transferHolds->get($occupancyKey, collect())->filter(
+                            fn (TransferSeatHold $hold) => $this->seatConflictService->segmentsOverlap(
+                                $trip,
+                                $pickup ?: $trip->start_from,
+                                $destination ?: $trip->end_to,
+                                $hold->pickup_point_id,
+                                $hold->dropping_point_id
+                            )
+                        )->pluck('seat_no'))
                         ->unique()
                         ->values()
                         ->all();
@@ -161,7 +184,7 @@ class TripDateAvailabilityService
             return self::NOT_OPEN;
         }
 
-        if ($this->isDayOff($trip, $date)) {
+        if (!$this->tripMatchesJourney($trip, $pickup, $destination) || $this->isDayOff($trip, $date)) {
             return self::NO_TRIP;
         }
 
@@ -206,12 +229,14 @@ class TripDateAvailabilityService
         $tripIds = $trips->pluck('id')->filter()->values();
 
         if ($tripIds->isEmpty()) {
-            return [collect(), collect()];
+            return [collect(), collect(), collect()];
         }
+        $afterLastDate = $lastDate->copy()->addDay()->format('Y-m-d');
 
         $bookings = BookedTicket::query()
             ->whereIntegerInRaw('trip_id', $tripIds->all())
-            ->whereBetween('date_of_journey', [$firstDate->format('Y-m-d'), $lastDate->format('Y-m-d')])
+            ->where('date_of_journey', '>=', $firstDate->format('Y-m-d'))
+            ->where('date_of_journey', '<', $afterLastDate)
             ->holdingSeats()
             ->get(['id', 'trip_id', 'date_of_journey', 'pickup_point', 'dropping_point', 'seats'])
             ->groupBy(fn (BookedTicket $booking) => $booking->trip_id . ':' . BusinessTime::parse(
@@ -220,11 +245,19 @@ class TripDateAvailabilityService
         $seatLocks = AdminSeatLock::query()
             ->active()
             ->whereIntegerInRaw('trip_id', $tripIds->all())
-            ->whereBetween('date_of_journey', [$firstDate->format('Y-m-d'), $lastDate->format('Y-m-d')])
+            ->where('date_of_journey', '>=', $firstDate->format('Y-m-d'))
+            ->where('date_of_journey', '<', $afterLastDate)
             ->get(['trip_id', 'date_of_journey', 'seat_no'])
             ->groupBy(fn (AdminSeatLock $lock) => $lock->trip_id . ':' . $lock->date_of_journey->format('Y-m-d'));
 
-        return [$bookings, $seatLocks];
+        $transferHolds = TransferSeatHold::query()->active()
+            ->whereIntegerInRaw('trip_id', $tripIds->all())
+            ->where('date_of_journey', '>=', $firstDate->format('Y-m-d'))
+            ->where('date_of_journey', '<', $afterLastDate)
+            ->get(['trip_id', 'date_of_journey', 'pickup_point_id', 'dropping_point_id', 'seat_no'])
+            ->groupBy(fn (TransferSeatHold $hold) => $hold->trip_id . ':' . $hold->date_of_journey->format('Y-m-d'));
+
+        return [$bookings, $seatLocks, $transferHolds];
     }
 
     private function isOpenForBooking(Trip $trip, Carbon $date, ?int $kioskId, int $cutoffMinutes): bool
@@ -269,33 +302,6 @@ class TripDateAvailabilityService
             return true;
         }
 
-        $stoppages = array_values(array_map('strval', (array) ($trip->route?->stoppages ?? [])));
-        $destinationId = (string) $destination;
-
-        if (!$pickup) {
-            return in_array($destinationId, $stoppages, true);
-        }
-
-        $orderedStops = $stoppages;
-        $tripStart = array_search((string) $trip->start_from, $orderedStops, true);
-        $tripEnd = array_search((string) $trip->end_to, $orderedStops, true);
-        if ($tripStart === false || $tripEnd === false) {
-            return false;
-        }
-        if ($tripStart > $tripEnd) {
-            $orderedStops = array_reverse($orderedStops);
-            $tripStart = array_search((string) $trip->start_from, $orderedStops, true);
-            $tripEnd = array_search((string) $trip->end_to, $orderedStops, true);
-        }
-
-        $pickupIndex = array_search((string) $pickup, $orderedStops, true);
-        $destinationIndex = array_search($destinationId, $orderedStops, true);
-
-        return $pickupIndex !== false
-            && $destinationIndex !== false
-            && $pickupIndex >= $tripStart
-            && $pickupIndex < $tripEnd
-            && $destinationIndex > $pickupIndex
-            && $destinationIndex <= $tripEnd;
+        return $this->seatConflictService->isValidSegment($trip, $pickup ?: $trip->start_from, $destination);
     }
 }

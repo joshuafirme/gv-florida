@@ -309,4 +309,128 @@ class TripDateAvailabilityServiceTest extends TestCase
         DB::table('counters')->insert(['id' => 1, 'name' => 'Origin']);
         DB::table('kiosks')->insert(['id' => 1, 'counter_id' => 1]);
     }
+
+    public function test_only_trips_serving_the_selected_destination_determine_fully_booked_dates(): void
+    {
+        $this->seedDestinationTrips();
+        $this->bookSeats(1, 1, 2);
+        $service = app(TripDateAvailabilityService::class);
+
+        foreach ([null, 7] as $kioskId) {
+            $trips = $kioskId ? [1, 2] : [];
+            $this->assertSame('fully_booked', $service->statuses($kioskId, $trips, 1, 2, 1)['2026-12-30']);
+            $this->assertSame('available', $service->statuses($kioskId, $trips, 1, 4, 1)['2026-12-30']);
+            $this->assertSame('available', $service->statuses($kioskId, $trips, 1, null, 1)['2026-12-30']);
+        }
+        DB::table('booked_tickets')->delete();
+        $this->bookSeats(2, 1, 4);
+        $this->assertSame('available', $service->statuses(null, [], 1, 2, 1)['2026-12-30']);
+        $this->assertSame('fully_booked', $service->statuses(null, [], 1, 4, 1)['2026-12-30']);
+        $this->assertSame('no_trip', $service->statuses(null, [], 1, 99, 1)['2026-12-30']);
+    }
+
+    public function test_destination_matching_uses_actual_trip_bounds_even_without_a_pickup_filter(): void
+    {
+        $this->seedDestinationTrips();
+        DB::table('vehicle_routes')->where('id', 1)->update(['stoppages' => '["1","2","3"]']);
+        DB::table('trips')->where('id', 1)->update(['end_to' => 3]);
+        $this->bookSeats(1, 1, 2);
+        $service = app(TripDateAvailabilityService::class);
+
+        $this->assertSame('fully_booked', $service->statuses(null, [], null, 2, 1)['2026-12-30']);
+        DB::table('trips')->where('id', 1)->update(['end_to' => 2]);
+        $this->assertSame('no_trip', $service->statuses(null, [], null, 3, 1)['2026-12-30']);
+        $this->assertSame('no_trip', $service->tripStatus(Trip::findOrFail(1), '2026-12-30', null, 1, 3));
+
+        DB::table('trips')->where('id', 1)->update(['start_from' => 3, 'end_to' => 1]);
+        $this->assertSame('fully_booked', $service->statuses(null, [], 3, 1, 1)['2026-12-30']);
+        $this->assertSame('no_trip', $service->statuses(null, [], 3, 4, 1)['2026-12-30']);
+    }
+
+    public function test_bookings_after_the_selected_stop_do_not_block_the_passenger_segment(): void
+    {
+        $this->seedDestinationTrips();
+        DB::table('vehicle_routes')->where('id', 1)->update(['stoppages' => '["1","2","3"]']);
+        DB::table('trips')->where('id', 1)->update(['end_to' => 3]);
+        $this->bookSeats(1, 2, 3);
+        $service = app(TripDateAvailabilityService::class);
+
+        $this->assertSame('available', $service->statuses(null, [], 1, 2, 1)['2026-12-30']);
+        $this->assertSame('fully_booked', $service->statuses(null, [], 1, 3, 1)['2026-12-30']);
+    }
+
+    public function test_guide_and_live_checks_agree_about_transfer_holds_locks_and_released_seats(): void
+    {
+        $this->seedDestinationTrips();
+        foreach (['1-1', '1-2'] as $seat) {
+            DB::table('transfer_seat_holds')->insert([
+                'trip_id' => 1, 'date_of_journey' => '2026-12-30', 'pickup_point_id' => 1,
+                'dropping_point_id' => 2, 'seat_no' => $seat, 'expires_at' => now()->addMinutes(5),
+            ]);
+        }
+        $service = app(TripDateAvailabilityService::class);
+        foreach (['fully_booked', 'available'] as $expected) {
+            $this->assertSame($expected, $service->statuses(null, [], 1, 2, 1)['2026-12-30']);
+            $this->assertSame($expected, $service->tripStatus(Trip::findOrFail(1), '2026-12-30', null, 1, 2));
+            DB::table('transfer_seat_holds')->update(['released_at' => now()]);
+        }
+        foreach (['1-1', '1-2'] as $seat) {
+            DB::table('admin_seat_locks')->insert([
+                'trip_id' => 1, 'date_of_journey' => '2026-12-30 00:00:00', 'seat_no' => $seat,
+            ]);
+        }
+        $this->assertSame('fully_booked', $service->statuses(null, [], 1, 2, 1)['2026-12-30']);
+        $this->assertSame('fully_booked', $service->tripStatus(Trip::findOrFail(1), '2026-12-30', null, 1, 2));
+    }
+
+    public function test_destination_availability_keeps_priority_seat_and_dated_channel_restrictions(): void
+    {
+        $this->seedDestinationTrips();
+        DB::table('trip_priority_seat_accesses')->delete();
+        $service = app(TripDateAvailabilityService::class);
+        $this->assertSame('fully_booked', $service->statuses(null, [], 1, 2, 1)['2026-12-30']);
+        $this->assertSame('available', $service->statuses(7, [1, 2], 1, 2, 1)['2026-12-30']);
+        DB::table('trip_channel_availabilities')->insert([
+            'trip_id' => 1, 'journey_date' => '2026-12-30 00:00:00', 'channel' => 'online', 'is_enabled' => false,
+        ]);
+        DB::table('trip_priority_seat_accesses')->insert([
+            'trip_id' => 2, 'journey_date' => '2026-12-30', 'online_enabled' => true,
+        ]);
+        $this->assertSame('not_open', $service->statuses(null, [], 1, 2, 1)['2026-12-30']);
+        $this->assertSame('available', $service->statuses(null, [], 1, 4, 1)['2026-12-30']);
+    }
+
+    private function seedDestinationTrips(): void
+    {
+        $this->travelTo(Carbon::parse('2026-12-29 09:00:00', 'Asia/Manila'));
+        Storage::fake('local');
+        DB::table('schedules')->insert(['id' => 1, 'start_from' => '23:00:00']);
+        DB::table('fleet_types')->insert([
+            'id' => 1, 'name' => 'Test Bus', 'seat_layout' => '1x1', 'deck_seats' => '[2]',
+            'last_row' => '[0]', 'prefixes' => '[""]', 'disabled_seats' => '[]',
+        ]);
+        DB::table('vehicle_routes')->insert([
+            ['id' => 1, 'stoppages' => '["1","2"]'],
+            ['id' => 2, 'stoppages' => '["1","4"]'],
+        ]);
+        foreach ([1 => 2, 2 => 4] as $id => $end) {
+            DB::table('trips')->insert([
+                'id' => $id, 'schedule_id' => 1, 'vehicle_route_id' => $id, 'fleet_type_id' => 1,
+                'start_from' => 1, 'end_to' => $end, 'day_off' => '[]', 'trip_status' => Status::TRIP_ON_TIME,
+            ]);
+            foreach (['2026-12-29', '2026-12-30'] as $date) {
+                DB::table('trip_priority_seat_accesses')->insert([
+                    'trip_id' => $id, 'journey_date' => $date, 'online_enabled' => true,
+                ]);
+            }
+        }
+    }
+
+    private function bookSeats(int $tripId, int $pickup, int $drop): void
+    {
+        DB::table('booked_tickets')->insert([
+            'trip_id' => $tripId, 'date_of_journey' => '2026-12-30', 'pickup_point' => $pickup,
+            'dropping_point' => $drop, 'seats' => '["1-1","1-2"]', 'status' => Status::BOOKED_APPROVED,
+        ]);
+    }
 }
