@@ -251,72 +251,25 @@ class SiteController extends Controller
         // -------------------------------
         // 4. MAIN FILTER LOGIC
         // -------------------------------
-        if ($pickup && $destination) {
-            Session::flash('pickup', $pickup);
+        if ($destination) {
+            if ($pickup) {
+                Session::flash('pickup', $pickup);
+            }
             Session::flash('destination', $destination);
 
             // Fetch temp collection to resolve route logic
             $tripsCollection = (clone $trips_query)->withoutEagerLoads()->reorder()
                 ->select(['id', 'vehicle_route_id', 'start_from', 'end_to'])
                 ->with('route:id,stoppages')->get();
-            $tripIdsFiltered = [];
-
-            foreach ($tripsCollection as $trip) {
-                $stoppages = array_values($trip->route?->stoppages ?: []);
-
-                $startPoint = array_search($trip->start_from, $stoppages);
-                $endPoint = array_search($trip->end_to, $stoppages);
-                $pickup_point = array_search($pickup, $stoppages);
-                $destination_point = array_search($destination, $stoppages);
-
-                if ($startPoint < $endPoint) {
-                    if (
-                        $pickup_point !== false && $destination_point !== false &&
-                        $pickup_point >= $startPoint &&
-                        $pickup_point < $endPoint &&
-                        $destination_point > $startPoint &&
-                        $destination_point <= $endPoint &&
-                        $pickup_point < $destination_point
-                    ) {
-                        $tripIdsFiltered[] = $trip->id;
-                    }
-                } else {
-                    $revArray = array_reverse($stoppages);
-
-                    $startPoint = array_search($trip->start_from, $revArray);
-                    $endPoint = array_search($trip->end_to, $revArray);
-                    $pickup_point = array_search($pickup, $revArray);
-                    $destination_point = array_search($destination, $revArray);
-
-                    if (
-                        $pickup_point !== false && $destination_point !== false &&
-                        $pickup_point >= $startPoint &&
-                        $pickup_point < $endPoint &&
-                        $destination_point > $startPoint &&
-                        $destination_point <= $endPoint &&
-                        $pickup_point < $destination_point
-                    ) {
-                        $tripIdsFiltered[] = $trip->id;
-                    }
-                }
-            }
+            $seatConflicts = app(SeatConflictService::class);
+            $tripIdsFiltered = $tripsCollection->filter(fn ($trip) => $seatConflicts
+                ->isValidSegment($trip, $pickup ?: $trip->start_from, $destination))->pluck('id')->all();
 
             // Rebuild Query with Filtered IDs
             $trips_query->whereIn('id', $tripIdsFiltered);
 
-        } else {
-            // Partial Filters (Only pickup or only destination)
-            if ($pickup) {
-                Session::flash('pickup', $pickup);
-            }
-
-            if ($destination) {
-                Session::flash('destination', $destination);
-                $trips_query->whereHas('route', function ($route) use ($destination) {
-                    $route->whereJsonContains('stoppages', (string) $destination)
-                        ->orWhereJsonContains('stoppages', (int) $destination);
-                });
-            }
+        } elseif ($pickup) {
+            Session::flash('pickup', $pickup);
         }
 
         if ($request->filled('province')) {
@@ -352,9 +305,24 @@ class SiteController extends Controller
         $selectedDestinationCounter = $destination
             ? Counter::active()->find($destination)
             : null;
+        $includeDateGuide = !$request->expectsJson() || $request->boolean('include_date_guide');
+        $journeyDateStatuses = $includeDateGuide
+            ? app(TripDateAvailabilityService::class)->statuses(
+                $request->kiosk_id ? (int) $request->kiosk_id : null,
+                $tripIds,
+                $pickup,
+                $destination,
+                getAllowedAdvanceBookingDays($request->kiosk_id),
+                $fleetTypeIds,
+                $request->province,
+                $this->normalizedFilterIds($request->input('routes')),
+                $this->normalizedFilterIds($request->input('schedules'))
+            )
+            : [];
 
         if ($request->expectsJson()) {
             $query = $request->query();
+            unset($query['include_date_guide']);
             if ($fleetTypeIds) {
                 $query['fleetType'] = $fleetTypeIds;
             } else {
@@ -364,7 +332,7 @@ class SiteController extends Controller
                 $request->date_of_journey ?: BusinessTime::now()
             )->format('m/d/Y');
 
-            return response()->json([
+            $payload = [
                 'html' => view('Template::partials.trip-list', compact(
                     'trips',
                     'emptyMessage',
@@ -378,7 +346,12 @@ class SiteController extends Controller
                 ))->render(),
                 'journey_date' => BusinessTime::parse($query['date_of_journey'])->format('Y-m-d'),
                 'url' => $request->url() . '?' . http_build_query($query),
-            ]);
+            ];
+            if ($includeDateGuide) {
+                $payload['date_statuses'] = $journeyDateStatuses;
+            }
+
+            return response()->json($payload);
         }
 
         $originTripsQuery = $this->getOriginTripQuery($request->kiosk_id, $request->date_of_journey);
@@ -396,15 +369,6 @@ class SiteController extends Controller
         $routes = VehicleRoute::active()->get();
         $provinces = Counter::active()->whereNotNull('location')->where('location', '!=', '')
             ->distinct()->orderBy('location')->pluck('location');
-        $journeyDateStatuses = app(TripDateAvailabilityService::class)->statuses(
-            $request->kiosk_id ? (int) $request->kiosk_id : null,
-            $tripIds,
-            $pickup,
-            $destination,
-            getAllowedAdvanceBookingDays($request->kiosk_id),
-            $fleetTypeIds,
-            $request->province
-        );
         $availableJourneyDates = array_keys(array_filter(
             $journeyDateStatuses,
             fn ($status) => $status === 'available'

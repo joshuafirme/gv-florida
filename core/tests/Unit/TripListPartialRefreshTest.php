@@ -54,6 +54,17 @@ class TripListPartialRefreshTest extends TestCase
         $this->assertStringContainsString("view('Template::partials.trip-results-summary'", $controller);
     }
 
+    public function test_destination_changes_refresh_the_date_guide_and_redraw_the_open_calendar(): void
+    {
+        $view = file_get_contents(resource_path('views/templates/basic/ticket.blade.php'));
+        $this->assertStringContainsString("\$(destinationSelect).on('change'", $view);
+        $this->assertStringContainsString('requestContext !== dateGuideContext', $view);
+        $this->assertStringContainsString("requestUrl.searchParams.set('include_date_guide', '1')", $view);
+        $this->assertStringContainsString('updateDateGuide(payload.date_statuses)', $view);
+        $this->assertStringContainsString("datePicker?.data('daterangepicker')?.updateCalendars()", $view);
+        $this->assertStringContainsString('requestController !== tripRequestController', $view);
+    }
+
     public function test_dynamic_trip_cards_keep_the_gvf_226_layout_structure(): void
     {
         $partial = file_get_contents(resource_path('views/templates/basic/partials/trip-list.blade.php'));

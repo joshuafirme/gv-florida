@@ -2157,6 +2157,8 @@
             let selectedJourneyDate = @json($dateOfJourneyDisplay);
             let journeyDateStatuses = readDateStatuses();
             let datePicker = null;
+            let dateGuideContext = dateGuideContextFor(new URL(window.location.href));
+            let dateGuideNeedsRefresh = false;
 
             function getResultsRegion() {
                 return document.getElementById('ticketResultsRegion');
@@ -2169,6 +2171,30 @@
                     console.error('Unable to read trip date availability.', error);
                     return {};
                 }
+            }
+
+            function dateGuideContextFor(url) {
+                const filters = name => Array.from(url.searchParams.entries())
+                    .filter(([key]) => key === name || key === `${name}[]` || key.startsWith(`${name}[`))
+                    .map(([, value]) => value).filter(Boolean).sort();
+
+                return JSON.stringify([
+                    url.searchParams.get('pickup') || url.searchParams.get('counter_id') || '',
+                    url.searchParams.get('destination') || url.searchParams.get('selected_destination') || '',
+                    url.searchParams.get('kiosk_id') || '',
+                    url.searchParams.get('province') || '',
+                    filters('fleetType'), filters('routes'), filters('schedules')
+                ]);
+            }
+
+            function updateDateGuide(statuses) {
+                journeyDateStatuses = statuses;
+                const region = getResultsRegion();
+                if (region) {
+                    region.dataset.dateStatuses = JSON.stringify(statuses);
+                    region.dataset.availableDates = JSON.stringify(Object.keys(statuses).filter(date => statuses[date] === 'available'));
+                }
+                datePicker?.data('daterangepicker')?.updateCalendars();
             }
 
             function initializeResultFilters() {
@@ -2300,7 +2326,19 @@
             }
 
             async function refreshTripList(url, options = {}) {
-                const settings = Object.assign({ history: 'replace', skeleton: true }, options);
+                const settings = Object.assign({ history: 'replace', skeleton: true, dateGuide: false }, options);
+                const requestContext = dateGuideContextFor(url);
+                const refreshGuide = settings.dateGuide || dateGuideNeedsRefresh || requestContext !== dateGuideContext;
+                const requestUrl = new URL(url);
+                requestUrl.searchParams.delete('include_date_guide');
+                if (refreshGuide) {
+                    requestUrl.searchParams.set('include_date_guide', '1');
+                    dateGuideNeedsRefresh = true;
+                    travelDateInput.setAttribute('aria-busy', 'true');
+                    if (requestContext !== dateGuideContext) {
+                        updateDateGuide({});
+                    }
+                }
 
                 if (tripRequestController) {
                     tripRequestController.abort();
@@ -2316,7 +2354,7 @@
                 }
 
                 try {
-                    const response = await fetch(url.toString(), {
+                    const response = await fetch(requestUrl.toString(), {
                         headers: {
                             'Accept': 'application/json',
                             'X-Requested-With': 'XMLHttpRequest'
@@ -2331,6 +2369,16 @@
 
                     if (requestController !== tripRequestController) {
                         return;
+                    }
+
+                    if (refreshGuide) {
+                        if (!payload.date_statuses || typeof payload.date_statuses !== 'object' || Array.isArray(payload.date_statuses)) {
+                            throw new Error('@lang('Unable to update date availability. Please try again.')');
+                        }
+                        dateGuideContext = requestContext;
+                        dateGuideNeedsRefresh = false;
+                        travelDateInput.setAttribute('aria-busy', 'false');
+                        updateDateGuide(payload.date_statuses);
                     }
 
                     tripListRegion.innerHTML = payload.html;
@@ -2430,6 +2478,9 @@
             }
 
             async function refreshForRouteChange(preferredDestination) {
+                dateGuideNeedsRefresh = true;
+                travelDateInput.setAttribute('aria-busy', 'true');
+                updateDateGuide({});
                 if (tripRequestController) {
                     tripRequestController.abort();
                     tripRequestController = null;
@@ -2483,10 +2534,11 @@
             }
 
             window.setInterval(function() {
-                if (!document.hidden && !tripRequestController) {
+                if (!document.hidden && !tripRequestController && !destinationRequestController) {
                     refreshTripList(buildTripListUrl(window.location.href, true), {
                         history: 'none',
-                        skeleton: false
+                        skeleton: false,
+                        dateGuide: Boolean(datePicker?.data('daterangepicker')?.isShowing)
                     });
                 }
             }, 30000);
@@ -2505,6 +2557,11 @@
 
             $(searchForm).on('submit', function(event) {
                 event.preventDefault();
+
+                if (dateGuideNeedsRefresh) {
+                    refreshTripList(buildTripListUrl(), { dateGuide: true });
+                    return;
+                }
 
                 const selectedDate = moment(travelDateInput.value, 'ddd, MMM D, YYYY', true);
                 const selectedStatus = selectedDate.isValid()
@@ -2600,6 +2657,11 @@
             });
 
             datePicker.on('show.daterangepicker', function(event, picker) {
+                if (!tripRequestController && !destinationRequestController) {
+                    refreshTripList(buildTripListUrl(window.location.href, true), {
+                        history: 'none', skeleton: false, dateGuide: true
+                    });
+                }
                 if (picker.container.find('.booking-date-guide').length) return;
 
                 picker.container.append(`
@@ -2640,7 +2702,12 @@
                 refreshForRouteChange(destinationSelect.value);
             });
 
-            loadDroppingPoints(requestedDestination).catch(function(error) {
+            loadDroppingPoints(requestedDestination).then(function() {
+                const url = buildTripListUrl();
+                if (dateGuideContextFor(url) !== dateGuideContext) {
+                    refreshTripList(url, { skeleton: false, dateGuide: true });
+                }
+            }).catch(function(error) {
                 if (error.name !== 'AbortError') {
                     reportTripListError(error.message || '@lang('Unable to load destinations.')');
                 }

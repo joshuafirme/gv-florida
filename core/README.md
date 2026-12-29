@@ -116,6 +116,23 @@ Unconfigured online recovery placeholders (`method_code = 0`) receive the per-ti
 
 There is no data backfill or repricing of existing payments. Old records have a null snapshot and retain their stored charge without an inferred per-ticket breakdown. Existing legacy cashier discount calculations remain unchanged; new payments retain their captured per-ticket fee policy when a cashier adds or removes a discount. Generic API deposits without a booking/ticket association are not treated as multi-ticket bookings.
 
+## Destination-Specific Date Guide
+
+The Date Guide evaluates all trips that can serve the selected origin-to-destination segment, not just the current results page or trips with that endpoint. Routes running beyond the destination can qualify; trips ending before it cannot. Forward and reverse segments use the same validation as seat selection and booking. Fully Booked means every open matching trip has no bookable seats on that segment. Unrelated destinations cannot make the date available or unavailable.
+
+Changing destination, origin, bus class, province, route, or schedule requests a fresh calendar. The open date picker redraws when it arrives. An old destination's map is cleared while the new one loads, and aborted/out-of-order responses cannot replace the latest map. Opening the calendar also refreshes availability; polling refreshes the guide only while the calendar is open. Ordinary pagination/list-only refreshes do not rebuild the entire advance-booking calendar.
+
+The existing `GET /tickets` JSON response retains `html`, `summary_html`, `journey_date`, and `url`. Clients can opt into the additional `date_statuses` object with `include_date_guide=1` and an `Accept: application/json` header. Its `YYYY-MM-DD` keys map to `available`, `fully_booked`, `no_trip`, or `not_open` for the configured booking window. Supply the existing `pickup`/`counter_id`, `destination`/`selected_destination`, `kiosk_id`, `fleetType[]`, `province`, `routes[]`, and `schedules[]` filters as applicable. The returned canonical `url` omits the opt-in flag. Without the flag, the existing lightweight response and query behavior remain unchanged.
+
+Calendar occupancy includes approved/unexpired seat-holding bookings, active administrator locks, and active unreleased/unconsumed transfer holds. Expired payments and released holds do not block seats. Priority-seat and dated channel restrictions still apply. Seat availability remains a display snapshot; server-side seat validation and transactional booking checks remain authoritative. No booking records, fares, or payment states are rewritten and no migration is required.
+
+Regression checks use local SQLite fixtures and mocked browser fetches, not live bookings or payment providers:
+
+```sh
+php vendor/bin/phpunit tests/Unit/TripDateAvailabilityServiceTest.php tests/Feature/TripSearchPerformanceTest.php tests/Unit/TripListPartialRefreshTest.php
+node --test tests/JavaScript/trip-date-guide.test.cjs
+```
+
 ## Booking Query Performance
 
 The trip list batches booked seats, administrator locks, and active transfer holds for the current page and selected travel date. Availability uses three queries regardless of the number of trip cards; route counters are loaded once per page. These are request-local display snapshots, not a cache used to approve bookings. Seat validation and payment processing still check live records and retain their locking safeguards.
