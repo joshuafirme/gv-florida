@@ -76,10 +76,12 @@
                 id="seatReleaseForm">
                 @csrf
                 <input type="hidden" name="booked_ticket_id" value="{{ $bookedTicket->id }}">
+                <input type="hidden" name="kiosk_id" value="{{ $kiosk_id }}">
             </form>
 
             <form action="{{ route('user.deposit.insert') }}" method="post" class="deposit-form" id="passengerFlowForm">
                 @csrf
+                <input type="hidden" name="kiosk_id" value="{{ $kiosk_id }}">
                 <input type="hidden" name="currency">
                 <input type="hidden" name="amount" value="{{ getAmount($bookedTicket->sub_total) }}">
                 <input type="hidden" name="passengers">
@@ -1304,6 +1306,10 @@
     </style>
 @endpush
 
+@push('script-lib')
+    <script src="{{ asset('assets/global/js/booking-navigation.js') }}"></script>
+@endpush
+
 @push('script')
     <script>
         (function($) {
@@ -1325,38 +1331,13 @@
             let pendingPaymentAfterAuthorization = false;
             let authorizationTimer = null;
             let authorizationInFlight = false;
-            let browserBackReleaseInProgress = false;
-
-            const seatReleaseHistoryKey = 'gvPaymentSeatRelease';
-            const seatReleaseHistoryState = String(@json($bookedTicket->id));
-            const currentHistoryState = window.history.state || {};
-
-            if (currentHistoryState[seatReleaseHistoryKey] !== seatReleaseHistoryState) {
-                window.history.replaceState({
-                    ...currentHistoryState,
-                    [seatReleaseHistoryKey]: 'release-' + seatReleaseHistoryState
-                }, document.title, window.location.href);
-                window.history.pushState({
-                    ...currentHistoryState,
-                    [seatReleaseHistoryKey]: seatReleaseHistoryState
-                }, document.title, window.location.href);
-            }
-
-            window.addEventListener('popstate', function(event) {
-                const state = event.state || {};
-
-                if (state[seatReleaseHistoryKey] !== 'release-' + seatReleaseHistoryState || browserBackReleaseInProgress) {
-                    return;
-                }
-
-                const releaseForm = document.getElementById('seatReleaseForm');
-                if (!releaseForm) {
-                    window.history.back();
-                    return;
-                }
-
-                browserBackReleaseInProgress = true;
-                releaseForm.submit();
+            const bookingNavigation = BookingNavigation.init({
+                releaseForm: document.getElementById('seatReleaseForm'),
+                bookingForm: document.getElementById('passengerFlowForm'),
+                ticketId: @json($bookedTicket->id),
+                refreshUrl: @json(route('user.deposit.index', array_filter(['kiosk_id' => $kiosk_id]))),
+                errorMessage: @json(__('Unable to go back safely. Please check your connection and try again. If you submitted a payment, ask the cashier to check its status first.')),
+                notify: function(message) { showMessage('error', message); }
             });
 
             function money(amount) {
@@ -2004,6 +1985,7 @@
                 $('input[name="passengers"]').val(JSON.stringify(passengerManifest));
                 calculateGateway();
                 $('#confirmPayment').prop('disabled', true).text('Validating payment...');
+                bookingNavigation.paymentStarted();
             });
 
             if (!$('.gateway-input:checked').length) {

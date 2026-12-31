@@ -118,7 +118,7 @@ class BookingPerTicketPaymentFeeTest extends TestCase
             $gateways->shouldReceive('validatePaynamicsChannel')->once()->andReturn($channel);
             $this->mock(ProcessController::class)->shouldReceive('redirect')->once()->andReturn(redirect('/fake-paynamics'));
         }
-        session(['booked_ticket_id' => $ticketId, 'seats' => $seats]);
+        session(['booked_ticket_id' => $ticketId, 'seats' => $seats, 'kiosk_id' => $methodCode === 1001 ? 1 : null]);
         $passengers = array_map(fn ($seat) => ['seat' => $seat, 'name' => 'Test Passenger', 'passenger_type' => 'regular'], $seats);
         $response = app(PaymentController::class)->depositInsert(Request::create('/deposit', 'POST', [
             'gateway' => $methodCode, 'currency' => 'PHP', 'amount' => $subtotal,
