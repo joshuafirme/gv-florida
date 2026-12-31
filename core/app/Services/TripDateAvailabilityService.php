@@ -6,7 +6,6 @@ use App\Constants\Status;
 use App\Models\AdminSeatLock;
 use App\Models\BookedTicket;
 use App\Models\Trip;
-use App\Models\TripChannelAvailability;
 use App\Support\BusinessTime;
 use Carbon\Carbon;
 use Illuminate\Support\Collection;
@@ -243,15 +242,8 @@ class TripDateAvailabilityService
             return false;
         }
 
-        $channel = $kioskId ? TripChannelAvailability::KIOSK : TripChannelAvailability::ONLINE;
-        $defaultColumn = $kioskId ? 'kiosk_booking_enabled' : 'online_booking_enabled';
         $dateKey = $date->format('Y-m-d');
-        $override = $trip->channelAvailabilities->first(
-            fn (TripChannelAvailability $availability) => $availability->channel === $channel
-                && $availability->journey_date?->format('Y-m-d') === $dateKey
-        );
-
-        if (!($override ? (bool) $override->is_enabled : (bool) $trip->{$defaultColumn})) {
+        if (!$trip->bookingEnabledFor($kioskId, $dateKey)) {
             return false;
         }
 
