@@ -12,6 +12,7 @@ use App\Models\Deposit;
 use App\Models\Discount;
 use App\Models\User;
 use App\Models\UserDiscount;
+use App\Services\BookingSessionRecovery;
 use App\Services\CashierTransactionRecorder;
 use App\Services\FareDiscountService;
 use App\Services\PendingPaymentExpirationService;
@@ -40,22 +41,27 @@ class PaymentController extends Controller
 
         if ($request->booked_ticket_id) {
             $booked_ticket_id = $request->booked_ticket_id;
-            session()->put('booked_ticket_id', $booked_ticket_id);
         }
 
         $bookedTicket = BookedTicket::find($booked_ticket_id);
 
         if (!$bookedTicket) {
-            $notify[] = 'Please Try again.';
-            return redirect()->route('ticket')->withNotify($notify);
+            return app(BookingSessionRecovery::class)->respond($request);
         }
 
-        if ($request->filled('booked_ticket_id') && $bookedTicket->user_id) {
-            abort_unless(
-                auth()->check() && (int) $bookedTicket->user_id === (int) auth()->id(),
-                403
-            );
+        if ($bookedTicket->kiosk_id && ((int) session('booked_ticket_id') !== (int) $bookedTicket->id
+            || (int) session('kiosk_id') !== (int) $bookedTicket->kiosk_id)) {
+            return app(BookingSessionRecovery::class)->respond($request);
+        }
+        if ($bookedTicket->user_id) {
+            abort_unless(auth()->check() && (int) $bookedTicket->user_id === (int) auth()->id(), 403);
+        }
+        if ((int) $bookedTicket->status === Status::BOOKED_EXPIRED) {
+            return app(BookingSessionRecovery::class)->respond($request, 'expired_booking');
+        }
+        session()->put('booked_ticket_id', $bookedTicket->id);
 
+        if ($request->filled('booked_ticket_id') && $bookedTicket->user_id) {
             $existingPayment = $bookedTicket->payment_record;
             if ($existingPayment && ((int) $existingPayment->method_code > 0
                 || !in_array((int) $existingPayment->status, [Status::PAYMENT_INITIATE, Status::PAYMENT_PENDING], true))) {
@@ -157,8 +163,17 @@ class PaymentController extends Controller
         ]);
 
         $sessionTicketId = (int) session('booked_ticket_id');
+        $receipt = session('released_booking');
 
-        abort_unless($sessionTicketId && $sessionTicketId === (int) $request->booked_ticket_id, 403);
+        if (is_array($receipt) && (int) ($receipt['ticket_id'] ?? 0) === (int) $request->booked_ticket_id
+            && (!$sessionTicketId || $sessionTicketId === (int) $request->booked_ticket_id)) {
+            return $this->seatReleaseResponse($request, $receipt['redirect_url']);
+        }
+        if (!$sessionTicketId) {
+            return app(BookingSessionRecovery::class)->respond($request);
+        }
+
+        abort_unless($sessionTicketId === (int) $request->booked_ticket_id, 403);
 
         $redirectUrl = route('ticket', ['kiosk_id' => session('kiosk_id')]);
         $released = DB::transaction(function () use ($sessionTicketId, &$redirectUrl) {
@@ -211,18 +226,35 @@ class PaymentController extends Controller
         });
 
         if (!$released) {
-            $notify[] = ['error', 'Seats with an existing payment transaction can no longer be released from this page.'];
-            return back()->withNotify($notify);
+            $message = 'This booking already has a payment transaction. Your seats were not released. Please check its payment status or ask the cashier before paying again.';
+            if ($request->expectsJson()) {
+                return response()->json(['code' => 'payment_already_started', 'message' => $message], 409);
+            }
+
+            return back()->withNotify([['error', $message]]);
         }
 
+        session()->put('released_booking', ['ticket_id' => $sessionTicketId, 'redirect_url' => $redirectUrl]);
         session()->forget(['pnr_number', 'booked_ticket_id', 'seats', 'Track']);
 
-        $notify[] = ['success', 'Your previous seat selection has been released.'];
-        return redirect($redirectUrl)->withNotify($notify);
+        return $this->seatReleaseResponse($request, $redirectUrl);
+    }
+
+    private function seatReleaseResponse(Request $request, string $redirectUrl)
+    {
+        $message = 'Your previous seat selection has been released.';
+        session()->flash('notify', [['success', $message]]);
+
+        return $request->expectsJson()
+            ? response()->json(['redirect_url' => $redirectUrl, 'message' => $message])
+            : redirect()->to($redirectUrl, 303);
     }
 
     public function depositInsert(Request $request)
     {
+        if (!session('booked_ticket_id')) {
+            return app(BookingSessionRecovery::class)->respond($request);
+        }
         $request->validate([
             'amount' => 'required|numeric|gt:0',
             'gateway' => 'required',
@@ -236,10 +268,12 @@ class PaymentController extends Controller
         $booked_ticket_id = session()->get('booked_ticket_id');
         $bookedTicket = BookedTicket::find($booked_ticket_id);
         if (!$bookedTicket) {
-            $notify[] = ['error', 'Invalid booking session. Please select your seats again.'];
-            return to_route('ticket')->withNotify($notify);
+            return app(BookingSessionRecovery::class)->respond($request);
         }
         $isKioskBooking = $bookedTicket->isKioskBooking();
+        if ($isKioskBooking) {
+            abort_unless((int) $bookedTicket->kiosk_id === (int) session('kiosk_id'), 403);
+        }
         if ($bookedTicket->user_id) {
             abort_unless((int) $bookedTicket->user_id === (int) auth()->id(), 403);
         }
@@ -505,6 +539,9 @@ class PaymentController extends Controller
     public function done()
     {
         $track = session()->get('Track');
+        if (!$track) {
+            return app(BookingSessionRecovery::class)->respond(request());
+        }
         $deposit = Deposit::where('trx', $track)->with([
             'gateway',
             'bookedTicket.user',
@@ -593,6 +630,9 @@ class PaymentController extends Controller
     public function depositConfirm()
     {
         $track = session()->get('Track');
+        if (!$track) {
+            return app(BookingSessionRecovery::class)->respond(request());
+        }
 
         $deposit = Deposit::where('trx', $track)
             ->where('status', Status::PAYMENT_INITIATE)
@@ -756,6 +796,9 @@ class PaymentController extends Controller
     public function manualDepositConfirm()
     {
         $track = session()->get('Track');
+        if (!$track) {
+            return app(BookingSessionRecovery::class)->respond(request());
+        }
         $data = Deposit::with('gateway')->where('status', Status::PAYMENT_INITIATE)->where('trx', $track)->first();
         abort_if(!$data, 404);
         if ($data->method_code > 999) {
@@ -778,6 +821,9 @@ class PaymentController extends Controller
     public function manualDepositUpdate(Request $request)
     {
         $track = session()->get('Track');
+        if (!$track) {
+            return app(BookingSessionRecovery::class)->respond($request);
+        }
 
         $data = Deposit::with('gateway')->whereIn('status', [Status::PAYMENT_INITIATE, Status::PAYMENT_PENDING])->where('trx', $track)->first();
         abort_if(!$data, 404);
