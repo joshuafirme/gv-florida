@@ -8,6 +8,9 @@
         $date_of_journey_formatted = formatDate($date_of_journey);
         $selectedPickupPoint = request('start_from') ?: request('pickup') ?: $trip->startFrom->id;
         $selectedDroppingPoint = request('dropping_point') ?: request('destination') ?: request('end_to') ?: $trip->endTo->id;
+        $confirmationDeckNames = count($seatLayout['decks']) > 1
+            ? array_column($seatLayout['decks'], 'name', 'number')
+            : [];
     @endphp
     @if ($kiosk_id)
         @php
@@ -1005,6 +1008,7 @@
                 var pickup = $('input[name="pickup_point"]').val();
                 var routeId = '{{ $trip->route->id }}';
                 var fleetTypeId = '{{ $trip->fleetType->id }}';
+                const confirmationDeckNames = @json($confirmationDeckNames);
                 const seatRealtime = {
                     key: @json(config('services.pusher.key')),
                     cluster: @json(config('services.pusher.cluster', 'ap1')),
@@ -1300,10 +1304,8 @@
                 }
 
                 function deckLabel(seat) {
-                    let deck = $(seat).closest('.seat-plan-inner').data('deck');
-                    if (deck == 1) return 'Lower Deck';
-                    if (deck == 2) return 'Upper Deck';
-                    return `Deck ${deck}`;
+                    const deck = $(seat).closest('.seat-plan-inner').data('deck');
+                    return confirmationDeckNames[deck] || '';
                 }
 
                 function formatSeatName(seat) {
@@ -1319,12 +1321,14 @@
                     let tags = [];
 
                     selectedSeats.each(function() {
-                        tags.push(`<span>${formatSeatName($(this).data('seat'))} &middot; ${deckLabel(this)}</span>`);
+                        const deck = deckLabel(this);
+                        const label = formatSeatName($(this).data('seat')) + (deck ? ' \u00b7 ' + deck : '');
+                        tags.push($('<span>').text(label)[0]);
                     });
 
                     $('.js-confirm-count').text(selectedCount);
                     $('.js-confirm-seat-word').text(seatWord);
-                    $('.js-confirm-tags').html(tags.join(''));
+                    $('.js-confirm-tags').empty().append(tags);
                     $('.js-confirm-total').text('{{ gs('cur_sym') }}' + total.toLocaleString('en-US', {
                         minimumFractionDigits: 2
                     }));
