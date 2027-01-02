@@ -170,8 +170,9 @@
     <div class="modal fade" id="discountOverrideModal" tabindex="-1" aria-hidden="true">
         <div class="modal-dialog modal-dialog-centered validation-dialog">
             <form class="modal-content validation-modal-content" id="discountOverrideForm">
-                <div class="modal-header"><h5 class="modal-title">Apply Discount Override</h5><button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>
+                <div class="modal-header"><h5 class="modal-title">Apply Discount Override</h5><button type="button" class="btn-close" id="discountCloseBtn" aria-label="Close"></button></div>
                 <div class="modal-body">
+                    <div class="alert alert-danger d-none" id="discountError" role="alert" aria-live="assertive"></div>
                     <p class="validation-help" id="discountPassenger"></p>
                     <label class="validation-label">Discount Type</label>
                     <div class="discount-options" id="discountOptions"></div>
@@ -198,11 +199,10 @@
                     </div>
                     <div>
                         <label class="validation-label" for="discountAuthorizationCode"><i class="las la-key text--primary"></i> Authorization Code</label>
-                        <input type="password" class="form-control" id="discountAuthorizationCode" name="authorization_code" placeholder="Authorized personnel code" autocomplete="new-password" required>
-                        <div class="invalid-feedback" id="discountError"></div>
+                        <input type="password" class="form-control" id="discountAuthorizationCode" name="authorization_code" placeholder="Authorized personnel code" autocomplete="new-password" aria-describedby="discountError" required>
                     </div>
                 </div>
-                <div class="modal-footer"><button type="button" class="btn btn-light" id="discountBackBtn"><i class="las la-arrow-left"></i> Back</button><button type="submit" class="btn btn--primary" id="applyDiscountBtn">Apply Discount</button></div>
+                <div class="modal-footer"><button type="button" class="btn btn-light" id="discountBackBtn"><i class="las la-arrow-left"></i> Continue without discount</button><button type="submit" class="btn btn--primary" id="applyDiscountBtn">Apply Discount</button></div>
             </form>
         </div>
     </div>
@@ -234,14 +234,45 @@
 @push('script')
 <script>
 (function($){
-    const detailsModal=new bootstrap.Modal(document.getElementById('onlineValidationModal'));
-    const discountModal=new bootstrap.Modal(document.getElementById('discountOverrideModal'));
+    const detailsElement=document.getElementById('onlineValidationModal');
+    const discountElement=document.getElementById('discountOverrideModal');
+    const detailsModal=new bootstrap.Modal(detailsElement);
+    const discountModal=new bootstrap.Modal(discountElement,{backdrop:'static',keyboard:false});
     const money=new Intl.NumberFormat('en-PH',{style:'currency',currency:'PHP'});
     let current=null;
     let selectedDiscount=null;
+    let discountDecisionPending=false;
+    let discountInFlight=false;
+    let validationInFlight=false;
+    let modalTransition=false;
+    let detailsRequest=0;
     const escape=value=>$('<div>').text(value??'-').html();
     const row=(label,value,className='')=>`<div class="validation-detail-row"><span>${escape(label)}</span><strong class="${className}">${escape(value)}</strong></div>`;
     function errorMessage(xhr){return xhr.responseJSON?.errors?Object.values(xhr.responseJSON.errors).flat()[0]:(xhr.responseJSON?.message||'Unable to complete the request.');}
+    function syncActions(){
+        const busy=discountInFlight||validationInFlight||modalTransition;
+        $('#validateTicketBtn').prop('disabled',!current||current.validated||discountDecisionPending||busy);
+        $('#openDiscountBtn').prop('disabled',!current||current.validated||busy);
+    }
+    function switchModal(fromElement,fromModal,toElement,toModal){
+        modalTransition=true;
+        syncActions();
+        fromElement.addEventListener('hidden.bs.modal',function(){
+            toElement.addEventListener('shown.bs.modal',function(){
+                modalTransition=false;
+                syncActions();
+                if(toElement===discountElement)$('#discountPassengerName').trigger('focus');
+            },{once:true});
+            toModal.show();
+        },{once:true});
+        fromModal.hide();
+    }
+    function showDiscountError(message,authorizationError=false){
+        $('#discountError').text(message).removeClass('d-none');
+        $('#discountAuthorizationCode').toggleClass('is-invalid',authorizationError).attr('aria-invalid',String(authorizationError));
+        if(authorizationError)$('#discountAuthorizationCode').val('');
+        notify('error',message);
+    }
     function render(ticket){
         current=ticket;
         $('#validationModalTitle').text(`Ticket - ${ticket.pnr}`);
@@ -262,39 +293,94 @@
         $('#openDiscountBtn').toggleClass('d-none',ticket.validated||ticket.discount_amount>0);
         $('#validateTicketBtn').toggleClass('d-none',ticket.validated).data('url',ticket.validate_url);
         $('#validationDoneBtn').toggleClass('d-none',!ticket.validated);
+        syncActions();
     }
     function load(url){
+        if(discountDecisionPending||discountInFlight||validationInFlight||modalTransition)return;
+        const requestId=++detailsRequest;
+        current=null;
         $('#validationLoading').removeClass('d-none');$('#validationDetails').addClass('d-none').empty();
-        $('#openDiscountBtn,#validateTicketBtn,#validationDoneBtn,#validationPrint').addClass('d-none');detailsModal.show();
-        $.getJSON(url).done(render).fail(xhr=>{notify('error',errorMessage(xhr));detailsModal.hide();});
+        $('#openDiscountBtn,#validateTicketBtn,#validationDoneBtn,#validationPrint').addClass('d-none');
+        if(!detailsElement.classList.contains('show')){
+            modalTransition=true;
+            detailsElement.addEventListener('shown.bs.modal',function(){modalTransition=false;syncActions();},{once:true});
+        }
+        detailsModal.show();
+        $.getJSON(url).done(ticket=>{if(requestId===detailsRequest)render(ticket);}).fail(xhr=>{if(requestId!==detailsRequest)return;notify('error',errorMessage(xhr));detailsModal.hide();});
     }
     $(document).on('click','.validation-details-btn',function(){load($(this).data('url'));});
     $('#openDiscountBtn').on('click',function(){
+        if(!current||current.validated||discountInFlight||validationInFlight||modalTransition)return;
+        discountDecisionPending=true;
         selectedDiscount=null;$('#discountPassenger').text(`${current.passenger_name} - PNR ${current.pnr} - Ref. ${current.reference_no}`);
-        $('#discountPassengerName').val(current.booking_passenger_name||'');$('#discountPassengerId,#discountReason,#discountApprovalRemarks,#discountAuthorizationCode').val('');$('#discountAuthorizationCode').removeClass('is-invalid');$('#discountError').text('');
+        $('#discountPassengerName').val(current.booking_passenger_name||'');$('#discountPassengerId,#discountReason,#discountApprovalRemarks,#discountAuthorizationCode').val('');$('#discountAuthorizationCode').removeClass('is-invalid').attr('aria-invalid','false');$('#discountError').empty().addClass('d-none');
         $('#discountOriginalFare').text(money.format(current.original_fare));$('#discountedFare,#discountCredit').text('-');
         $('#discountOptions').html((current.discounts||[]).map(d=>`<button type="button" class="discount-option" data-id="${d.id}" data-name="${escape(d.name)}" data-percentage="${d.percentage}">${escape(d.name)} - ${Number(d.percentage)}%</button>`).join(''));
-        detailsModal.hide();discountModal.show();
+        switchModal(detailsElement,detailsModal,discountElement,discountModal);
     });
     $(document).on('click','.discount-option',function(){
+        if(discountInFlight||modalTransition)return;
         $('.discount-option').removeClass('is-active');$(this).addClass('is-active');selectedDiscount={id:$(this).data('id'),name:$(this).data('name'),percentage:Number($(this).data('percentage'))};
         const netFare=Math.round((current.original_fare*(1-(selectedDiscount.percentage/100)))/5)*5;const amount=Math.max(current.original_fare-netFare,0);$('#discountFareLabel').text(`Discounted fare (${selectedDiscount.name})`);$('#discountedFare').text(money.format(netFare));$('#discountCredit').text(`-${money.format(amount)}`);
     });
-    $('#discountBackBtn').on('click',function(){discountModal.hide();detailsModal.show();});
+    $('#discountBackBtn,#discountCloseBtn').on('click',function(){
+        if(discountInFlight||modalTransition)return;
+        if(!window.confirm(@json(__('Continue without applying the discount?'))))return;
+        discountDecisionPending=false;
+        switchModal(discountElement,discountModal,detailsElement,detailsModal);
+    });
+    discountElement.addEventListener('hide.bs.modal',function(event){
+        if(discountInFlight||discountDecisionPending)event.preventDefault();
+    });
     $('#discountOverrideModal').on('hidden.bs.modal',function(){$('#discountAuthorizationCode').val('').attr('type','password');});
     $('#discountOverrideForm').on('submit',function(event){
-        event.preventDefault();if(!selectedDiscount){notify('error','Select a discount type.');return;}
-        const button=$('#applyDiscountBtn').prop('disabled',true);$('#discountError').text('');
-        $.post(current.discount_url,{_token:'{{ csrf_token() }}',discount_id:selectedDiscount.id,passenger_name:$('#discountPassengerName').val(),passenger_id:$('#discountPassengerId').val(),reason:$('#discountReason').val(),approval_remarks:$('#discountApprovalRemarks').val(),authorization_code:$('#discountAuthorizationCode').val()})
-            .done(result=>{notify('success',result.message);current=result.ticket;discountModal.hide();detailsModal.show();render(current);})
-            .fail(xhr=>{$('#discountError').text(errorMessage(xhr));$('#discountAuthorizationCode').addClass('is-invalid').val('');notify('error',errorMessage(xhr));})
-            .always(()=>button.prop('disabled',false));
+        event.preventDefault();
+        if(!current||current.validated||!discountDecisionPending||discountInFlight||modalTransition)return;
+        if(!selectedDiscount){showDiscountError('Select a discount type.');return;}
+        const ticket=current;
+        const data={_token:'{{ csrf_token() }}',discount_id:selectedDiscount.id,passenger_name:$('#discountPassengerName').val(),passenger_id:$('#discountPassengerId').val(),reason:$('#discountReason').val(),approval_remarks:$('#discountApprovalRemarks').val(),authorization_code:$('#discountAuthorizationCode').val()};
+        discountInFlight=true;
+        $('#discountOverrideForm :input').prop('disabled',true);
+        $('#discountError').empty().addClass('d-none');
+        syncActions();
+        $.ajax({url:ticket.discount_url,method:'POST',dataType:'json',headers:{Accept:'application/json'},data})
+            .done(result=>{
+                if(current!==ticket)return;
+                if(!result?.ticket||String(result.ticket.slip_id)!==String(ticket.slip_id)||!result.ticket.discount_authorized_at){
+                    showDiscountError('The discount could not be confirmed. Please try again.');
+                    return;
+                }
+                discountInFlight=false;
+                discountDecisionPending=false;
+                notify('success',result.message);
+                render(result.ticket);
+                switchModal(discountElement,discountModal,detailsElement,detailsModal);
+            })
+            .fail(xhr=>{
+                if(current!==ticket)return;
+                showDiscountError(errorMessage(xhr),Boolean(xhr.responseJSON?.errors?.authorization_code));
+            })
+            .always(()=>{
+                discountInFlight=false;
+                $('#discountOverrideForm :input').prop('disabled',false);
+                syncActions();
+                if(discountDecisionPending&&!modalTransition)$('#discountAuthorizationCode').trigger('focus');
+            });
     });
     $('#validateTicketBtn').on('click',function(){
+        if(!current||current.validated||discountDecisionPending||discountInFlight||validationInFlight||modalTransition)return;
         if(!window.confirm(@json(__('Are you sure you want to validate this ticket?')))){return;}
-        const button=$(this).prop('disabled',true);$.post($(this).data('url'),{_token:'{{ csrf_token() }}'})
-            .done(result=>{notify('success',result.message);window.open(result.print_url,'_blank','noopener');setTimeout(()=>window.location.reload(),500);})
-            .fail(xhr=>{notify('error',errorMessage(xhr));button.prop('disabled',false);});
+        validationInFlight=true;
+        syncActions();
+        $.ajax({url:current.validate_url,method:'POST',dataType:'json',headers:{Accept:'application/json'},data:{_token:'{{ csrf_token() }}'}})
+            .done(result=>{
+                if(!result||typeof result.print_url!=='string'||!result.print_url){
+                    notify('error','Ticket validation could not be confirmed. Please check its status before trying again.');
+                    validationInFlight=false;syncActions();return;
+                }
+                notify('success',result.message);window.open(result.print_url,'_blank','noopener');setTimeout(()=>window.location.reload(),500);
+            })
+            .fail(xhr=>{notify('error',errorMessage(xhr));validationInFlight=false;syncActions();});
     });
 })(jQuery);
 </script>

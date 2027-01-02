@@ -11,6 +11,7 @@ use App\Http\Middleware\RegistrationStep;
 use Illuminate\Foundation\Application;
 use Illuminate\Foundation\Configuration\Exceptions;
 use Illuminate\Foundation\Configuration\Middleware;
+use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Route;
 use Laramin\Utility\VugiChugi;
 use Symfony\Component\HttpFoundation\Response;
@@ -79,10 +80,12 @@ return Application::configure(basePath: dirname(__DIR__))
         );
     })
     ->withExceptions(function (Exceptions $exceptions) {
-        $exceptions->shouldRenderJsonWhen(function () {
-            if (request()->is('api/*')) {
+        $exceptions->shouldRenderJsonWhen(function (Request $request) {
+            if ($request->is('api/*')) {
                 return true;
             }
+
+            return $request->routeIs('admin.online.ticket.validation.*') && $request->expectsJson();
         });
         $exceptions->respond(function (Response $response) {
             if ($response->getStatusCode() === 401) {

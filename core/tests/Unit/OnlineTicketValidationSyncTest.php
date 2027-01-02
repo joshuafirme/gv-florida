@@ -30,6 +30,7 @@ class OnlineTicketValidationSyncTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
+        $this->travelTo(\App\Support\BusinessTime::parse('2026-12-01 10:00:00'));
         Schema::create('booked_tickets', function (Blueprint $table) {
             $table->id();
             $table->unsignedInteger('user_id');
